@@ -101,3 +101,25 @@ def test_ingest_fails_when_the_archive_is_absent(tmp_path: Path) -> None:
     )
     # Then it exits non-zero
     assert result.exit_code == 1
+
+
+def test_simulate_can_replay_only_the_first_days(processed: Path) -> None:
+    # Given the two-day synthetic trace, where app "a" appears only on day 2
+    # When only day 1 is replayed
+    result = runner.invoke(
+        app, ["simulate", str(processed), "--profile", str(AWS_PROFILE), "--days", "1"]
+    )
+    # Then two apps and their 15 day-1 invocations remain, 2 of them cold
+    assert result.exit_code == 0
+    assert "on 2 apps" in result.output
+    assert "(13.333%)" in result.output
+
+
+def test_compare_scores_fixed_and_hybrid_policies_together(processed: Path) -> None:
+    # Given the synthetic trace
+    # When `prewarm compare` runs
+    result = runner.invoke(app, ["compare", str(processed), "--profile", str(AWS_PROFILE)])
+    # Then both families appear, with waste relative to the 10-minute baseline
+    assert result.exit_code == 0
+    assert "hybrid-240min" in result.output
+    assert "100.0%" in result.output

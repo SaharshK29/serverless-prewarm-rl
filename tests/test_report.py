@@ -74,3 +74,13 @@ def test_cold_start_percentiles_are_taken_over_apps(trace: Trace) -> None:
     # Then the median app sits halfway between them, not at the pooled 3/7
     by_percentile = dict(summary.cold_start_pct_by_app_percentile)
     assert by_percentile[50] == pytest.approx((100 / 3 + 100) / 2)
+
+
+def test_equal_memory_waste_and_always_cold_apps_are_reported(trace: Trace) -> None:
+    # Given app 0 (2 of 6 cold, 25 wasted minutes) and app 1 (1 of 1 cold, 10)
+    result = simulate(trace, FixedKeepAlive(keep_alive=10).decide(trace))
+    # When summarized
+    summary = summarize(trace, result, PRICING)
+    # Then waste ignores memory, and one app of two is always cold
+    assert summary.wasted_app_minutes == 35
+    assert summary.always_cold_app_pct == pytest.approx(50.0)

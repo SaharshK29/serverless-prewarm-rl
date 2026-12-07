@@ -24,16 +24,23 @@ A fixed keep-alive of *k* minutes is the case `pre_warm = 0`, `keep_alive = k`.
 
 ## Validation against the paper
 
-Fixed 10-minute keep-alive on the full released 2019 trace:
+Fixed keep-alive on the first week of the 2019 trace, the window the paper
+simulates:
 
 | | This simulator | Shahrad et al., ATC 2020 |
 |---|---|---|
-| cold-start % of the 75th-percentile app | **50.00%** | **50.3%** |
+| 10 min, cold-start % of the 75th-percentile app | **52.60%** | **50.3%** |
+| 60 min, same metric | **25.00%** | **25%** |
+| 120 min, waste relative to 10 min | **+29.9%** | **almost +30%** |
 
 The paper ran on the full internal dataset; the release is a sample that
-Microsoft states is distributionally representative. Agreement to 0.3
-percentage points is the strongest available evidence that these semantics
-match the paper's. It is the gate Phase 3 builds on.
+Microsoft states is distributionally representative. Agreement on three
+figures across two metrics is good evidence that these semantics match the
+paper's. The hybrid policy is compared in
+[`hybrid-histogram.md`](hybrid-histogram.md).
+
+An earlier version of this page reported 50.00% against 50.3%. That run
+covered both weeks, so the closer match was partly coincidence.
 
 ## Behaviour across keep-alive values
 

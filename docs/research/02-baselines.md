@@ -48,6 +48,8 @@ Three regimes:
 | Parameter | Value |
 |---|---|
 | Histogram bin width | 1 minute |
+| Representativeness test | CV of the bin counts, threshold 2 |
+| ARIMA | `auto_arima` from `pmdarima`, 15% margin either side of the prediction |
 | Histogram range | 4 hours (240 bins), configurable |
 | Pre-warm percentile | 5th |
 | Keep-alive percentile | 99th |
@@ -58,38 +60,21 @@ The `[5, 99]` percentile pair with a 10% margin was consistent across sources
 and is reported in the paper's own sensitivity analysis as the configuration
 that cuts wasted memory without materially worsening cold starts.
 
-### Needs verification against the paper PDF
+### Resolved against the paper, 2026-12-07
 
-These were reported as approximate, implicit, or inferred. None may appear in
-the README until read off the paper:
+Read from the preprint, replacing the secondary summaries these notes began
+with:
 
-| Item | Reported as | Why suspect |
+| Item | Secondary sources said | The paper says |
 |---|---|---|
-| Coefficient-of-variation threshold for "representative histogram" | ~0.6 | Explicitly labelled "implicit / approximate"; the paper may use a different test entirely |
-| Minimum observations before trusting the histogram | ~10–20 | Labelled approximate |
-| ARIMA margin | 15% either side of prediction | Plausible but unsourced |
-| OOB fraction that triggers the ARIMA path | >10% of invocations | Looks like an invention of the summariser |
-| ARIMA implementation | `auto_arima` from `pmdarima` | Likely an implementation suggestion, not the paper's choice |
+| CV threshold | ~0.6 | 2, on the CV of the histogram's bin counts |
+| Minimum observations | ~10-20 | none stated |
+| ARIMA trigger | >10% of invocations out of bounds | when the histogram "does not capture most ITs"; no number |
+| Hybrid cold starts at the p75 app | ~12-15%, or ~25% | no percentage in the text; fixed 10 min has ~2.5x more at equal memory, so ~20% |
+| Simulation window | not mentioned | the first week of the trace |
 
-### Contradicted — resolve before quoting
-
-Both searches agree the **fixed 10-minute baseline yields a 50.3% cold-start
-rate at the 75th-percentile application**. They disagree on what the hybrid
-policy achieves:
-
-- One reported ~12–15% (a ~70% reduction).
-- The other reported ~25% (consistent with the paper's "2.5x fewer cold
-  starts" phrasing, since 50.3 / 2.5 ≈ 20%).
-
-**Action:** read Figure 15 and the Section 5.2 text directly. Until then the
-only quotable number is the 50.3% baseline, plus the paper's qualitative claim
-of fewer cold starts at equal-or-lower memory.
-
-**Update 2026-12-07:** the 50.3% baseline is now independently reproduced —
-this project's simulator gives **50.00%** for the 75th-percentile app under a
-fixed 10-minute keep-alive on the full released 2019 trace
-(see [`../simulator.md`](../simulator.md)). That confirms the shared figure
-and the replay semantics; it does not settle the hybrid-policy contradiction.
+Our reproduction and its differences:
+[`../hybrid-histogram.md`](../hybrid-histogram.md).
 
 ## Prior art worth implementing as additional baselines
 

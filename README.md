@@ -8,10 +8,10 @@ keep-alive baselines under an explicit dollar cost model.
 [![Python 3.13+](https://img.shields.io/badge/python-3.13%2B-blue)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-> **Status: pre-alpha.** Ingest and a deterministic replay simulator work on
-> the full Azure 2019 trace and reproduce the published fixed-keep-alive
-> baseline. The hybrid-histogram baseline and the learned policy are not
-> written yet. See [Roadmap](#roadmap) and
+> **Status: pre-alpha.** Ingest, a deterministic replay simulator, and the
+> fixed and hybrid-histogram baselines work on the full Azure 2019 trace and
+> land close to the published figures. The learned policy is not written yet.
+> See [Roadmap](#roadmap) and
 > [What is not yet true](#what-is-not-yet-true).
 
 ## The problem
@@ -71,15 +71,20 @@ definitions.
 
 ## The baseline to beat
 
-The fixed 10-minute keep-alive yields a **50.3% cold-start rate at the
-75th-percentile application** (Shahrad et al., ATC 2020). **This simulator
-reproduces it: 50.00%** on the full released trace — the evidence that its
-semantics match the paper's ([`docs/simulator.md`](docs/simulator.md)).
+Cold-start rate of the 75th-percentile app on week 1 of the trace, the window
+Shahrad et al. (ATC 2020) simulate, with waste relative to the fixed policy:
 
-The hybrid histogram policy improves substantially on that at equal or lower
-memory; the exact figure is
-[currently contradicted across secondary sources](docs/research/02-baselines.md#contradicted--resolve-before-quoting)
-and is deliberately not quoted here until it is read off the paper.
+| Policy | Paper | This repo | Waste |
+|---|---|---|---|
+| Fixed 10-minute keep-alive | 50.3% | 52.60% | 100% |
+| Hybrid histogram, 4 h range | ~20% (stated as ~2.5x fewer) | 23.08% (2.28x fewer) | 97.8% |
+
+The hybrid row is the number a learned policy has to beat. It omits the
+paper's ARIMA component. Every figure compared, including two that do not
+reproduce: [`docs/hybrid-histogram.md`](docs/hybrid-histogram.md).
+
+> **Correction.** This README previously claimed a 50.00% match to the paper's
+> 50.3%. That run used both weeks of the trace; the paper used one.
 
 ## Quickstart
 
@@ -104,6 +109,7 @@ curl -sSL --fail -o data/raw/azurefunctions_dataset2019.tar.xz \
   https://github.com/Azure/AzurePublicDataset/releases/download/dataset-functions-2019/azurefunctions_dataset2019_azurefunctions-dataset2019.tar.xz
 uv run prewarm ingest                    # ~40 s, ~3 GB RAM
 uv run prewarm simulate --keep-alive 10  # ~1 s replay
+uv run prewarm compare                   # every baseline, week 1
 ```
 
 Run every gate CI runs:
@@ -122,11 +128,13 @@ src/prewarm/
   ingest.py    raw archive -> verified, sorted app-minute parquet + manifest
   trace.py     the replayable Trace; every invariant checked at construction
   policy.py    the Policy protocol, Windows, and the fixed keep-alive baseline
+  hybrid.py    the hybrid histogram baseline (compiled with numba)
   simulator.py vectorized replay: cold starts and wasted residency per app
   report.py    per-app results -> percentiles and dollars
   cli.py       command-line entry point
 docs/
-  simulator.md      replay semantics, validation, determinism, limitations
+  simulator.md         replay semantics, validation, determinism, limitations
+  hybrid-histogram.md  hybrid baseline: reproduction, open choices, limitations
 docs/research/
   01-datasets.md    Azure trace catalogue, schemas, licences, caveats
   02-baselines.md   prior art, the baseline algorithm, the novelty gap
@@ -163,8 +171,8 @@ original source with a recorded checksum.
 |---|---|---|
 | 0 | Cost model, research foundation, CI | **done** |
 | 1 | Trace ingest with checksums | **done** — totals match an independent measurement exactly |
-| 2 | Deterministic replay simulator | **done** — identical digests across independent rebuilds; reproduces the paper's 50.3% as 50.00% |
-| 3 | Fixed-TTL + hybrid histogram baselines | cold-start counts reproduce published figures |
+| 2 | Deterministic replay simulator | **done** — identical digests across independent rebuilds |
+| 3 | Fixed-TTL + hybrid histogram baselines | **done, without ARIMA** — most published figures reproduce closely; [two do not](docs/hybrid-histogram.md#reproduction) |
 | 4 | Offline RL policy + doubly-robust off-policy evaluation | beats baselines with non-overlapping CIs |
 | 5 | Decision service with a non-ML safety shield | shadow-mode delta on held-out traces |
 
@@ -173,8 +181,8 @@ original source with a recorded checksum.
 Stated plainly, because a pre-alpha README that reads like a finished product
 is worthless:
 
-- Only the fixed keep-alive baseline exists. The hybrid histogram and
-  FaasCache baselines are not implemented.
+- The hybrid histogram baseline has no ARIMA component, and the FaasCache
+  baseline is not implemented.
 - No policy has been trained, and no claim that anything beats the baselines
   is made anywhere in this repository.
 - The 2021 trace is acquired but not ingested; the binning-distortion study
@@ -185,8 +193,8 @@ is worthless:
 - GCP Cloud Run idle pricing is not yet derived, so no Cloud Run profile ships.
 
 What *does* exist: a sourced cost model with the arithmetic shown, a verified
-and reproducible trace, a replay simulator that reproduces the paper's
-baseline, and a repository where `make ci` is green.
+and reproducible trace, a replay simulator, two published baselines checked
+against their paper, and a repository where `make ci` is green.
 
 ## Citing the inputs
 
