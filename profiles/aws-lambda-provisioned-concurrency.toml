@@ -1,0 +1,28 @@
+# AWS Lambda, x86_64, us-east-1.
+#
+# The three usd_per_* price fields are published vendor rates, verified against
+# the AWS Lambda pricing page on 2026-12-07. Do not edit them without updating
+# source_url and docs/research/03-cost-model.md.
+#
+# usd_per_cold_start_second is NOT a vendor price. It is the operator's own
+# valuation of user-visible latency and the only knob that decides how
+# aggressively a policy should buy warmth. The default below is a documented
+# placeholder, not a measurement -- see docs/research/03-cost-model.md for the
+# break-even arithmetic it implies.
+
+name = "aws-lambda-provisioned-concurrency-us-east-1"
+source_url = "https://aws.amazon.com/lambda/pricing/"
+
+# On-demand metered compute while a request executes.
+usd_per_gib_second = 0.0000166667
+
+# $0.20 per 1M requests.
+usd_per_request = 0.0000002
+
+# Provisioned Concurrency: the price of memory held by an idle warm instance.
+# 4.0x cheaper per GiB-second than on-demand compute.
+usd_per_warm_gib_second = 0.0000041667
+
+# Operator-chosen latency valuation: $0.001 per second of added cold-start
+# latency, i.e. ~$0.0006 for a typical 600 ms Python cold start.
+usd_per_cold_start_second = 0.001

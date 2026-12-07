@@ -1,0 +1,140 @@
+[project]
+name = "prewarm"
+version = "0.1.0"
+description = "Learned keep-warm control for serverless functions: offline RL on real Azure Functions traces."
+readme = "README.md"
+requires-python = ">=3.13"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Saharsh Karandikar", email = "saharsh0968@gmail.com" }]
+keywords = [
+    "serverless",
+    "faas",
+    "cold-start",
+    "keep-alive",
+    "autoscaling",
+    "reinforcement-learning",
+    "offline-rl",
+]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: System :: Distributed Computing",
+    "Typing :: Typed",
+]
+dependencies = [
+    "pydantic>=2.10",
+    "rich>=13.9",
+    "typer>=0.15",
+]
+
+[project.urls]
+Homepage = "https://github.com/SaharshK29/serverless-prewarm-rl"
+Repository = "https://github.com/SaharshK29/serverless-prewarm-rl"
+Issues = "https://github.com/SaharshK29/serverless-prewarm-rl/issues"
+
+[project.scripts]
+prewarm = "prewarm.cli:app"
+
+[dependency-groups]
+dev = [
+    "basedpyright>=1.21",
+    "pre-commit>=4.0",
+    "pytest>=8",
+    "pytest-cov>=6",
+    "ruff>=0.8",
+]
+
+[build-system]
+requires = ["uv_build>=0.12.15,<0.13.0"]
+build-backend = "uv_build"
+
+# ─────────────────────────────────────────────────────────────────────
+# basedpyright — "all" sets every diagnostic to error.
+# https://docs.basedpyright.com/latest/configuration/config-files/
+# ─────────────────────────────────────────────────────────────────────
+[tool.basedpyright]
+typeCheckingMode = "all"
+pythonVersion = "3.13"
+pythonPlatform = "All"
+include = ["src", "tests"]
+exclude = ["**/__pycache__", "**/.venv", "**/build", "**/dist"]
+
+reportUnusedCallResult = "warning"
+reportUnnecessaryTypeIgnoreComment = "error"
+reportUnusedVariable = "error"
+reportMissingParameterType = "error"
+reportPrivateUsage = "error"
+
+# ─────────────────────────────────────────────────────────────────────
+# ruff — every rule on, minus the documented formatter conflicts.
+# https://docs.astral.sh/ruff/linter/#rule-selection
+# ─────────────────────────────────────────────────────────────────────
+[tool.ruff]
+target-version = "py313"
+line-length = 96
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    "COM812", # conflicts with ruff format
+    "ISC001", # conflicts with ruff format
+    "D203",   # mutually exclusive with D211
+    "D213",   # mutually exclusive with D212
+    "CPY001", # no per-file copyright header
+    "FBT001", # boolean positional arg — typer needs these
+    "FBT002",
+    "TD002",  # TODO author
+    "TD003",  # TODO issue link
+    "FIX002", # TODOs are allowed
+]
+fixable = ["ALL"]
+unfixable = []
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = [
+    "S101",    # assert is how pytest works
+    "ARG",     # fixtures look unused
+    "PLR2004", # magic numbers are test data
+    "SLF001",  # tests reach into internals
+    "D",       # test names are the documentation
+    "INP001",  # tests are not an importable package
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["typer.Argument", "typer.Option"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+docstring-code-format = true
+docstring-code-line-length = "dynamic"
+
+# ─────────────────────────────────────────────────────────────────────
+# pytest
+# ─────────────────────────────────────────────────────────────────────
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-config", "--strict-markers"]
+filterwarnings = ["error"]
+
+# ─────────────────────────────────────────────────────────────────────
+# coverage
+# ─────────────────────────────────────────────────────────────────────
+[tool.coverage.run]
+source = ["src"]
+branch = true
+
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+]

@@ -1,0 +1,58 @@
+# ── Python ────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+wheels/
+.venv/
+venv/
+
+# ── Tooling caches ────────────────────────────────────────────────────
+.pytest_cache/
+.ruff_cache/
+.basedpyright/
+.mypy_cache/
+.hypothesis/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# ── Datasets and run artifacts ────────────────────────────────────────
+# Traces are large and redistributable only from their original source.
+# Everything under data/ except the layout docs is reproducible by the
+# ingest step; nothing here belongs in git history.
+data/raw/
+data/interim/
+data/processed/
+artifacts/
+runs/
+checkpoints/
+wandb/
+mlruns/
+outputs/
+*.parquet
+*.feather
+*.csv.gz
+*.tar.xz
+*.tar.gz
+*.rar
+*.zip
+
+# Small committed fixtures are the one exception.
+!tests/fixtures/**
+
+# ── Secrets and local config ──────────────────────────────────────────
+.env
+.env.*
+!.env.example
+
+# ── Editors and OS ────────────────────────────────────────────────────
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
