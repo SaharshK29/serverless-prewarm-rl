@@ -21,6 +21,7 @@ Mebibytes = NewType("Mebibytes", int)
 GibibyteSeconds = NewType("GibibyteSeconds", float)
 
 MEBIBYTES_PER_GIBIBYTE: Final = 1024.0
+SECONDS_PER_MINUTE: Final = 60.0
 SECONDS_PER_HOUR: Final = 3600.0
 
 

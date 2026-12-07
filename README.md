@@ -8,9 +8,11 @@ keep-alive baselines under an explicit dollar cost model.
 [![Python 3.13+](https://img.shields.io/badge/python-3.13%2B-blue)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-> **Status: pre-alpha.** The cost model and research foundation are in place.
-> The trace ingest, simulator, baselines and policy are not written yet. See
-> [Roadmap](#roadmap) and [What is not yet true](#what-is-not-yet-true).
+> **Status: pre-alpha.** Ingest and a deterministic replay simulator work on
+> the full Azure 2019 trace and reproduce the published fixed-keep-alive
+> baseline. The hybrid-histogram baseline and the learned policy are not
+> written yet. See [Roadmap](#roadmap) and
+> [What is not yet true](#what-is-not-yet-true).
 
 ## The problem
 
@@ -43,8 +45,9 @@ as a **curve over the cost of latency**, never a single number.
 
 A reproducible harness plus a learned policy:
 
-- **A deterministic trace-replay simulator.** Same trace, same seed, same
-  numbers — bit-identical. Everything else depends on this.
+- **A deterministic trace-replay simulator.** Same trace, same policy, same
+  numbers — bit-identical, checked by digest. Replays all 90.6M app-minutes of
+  the 2019 trace in about a second. Everything else depends on this.
 - **Published baselines, reimplemented.** Fixed 10-minute TTL, the
   [hybrid histogram policy](https://files.usenix.org/s3fs-public/cdn/atc20-shahrad.pdf)
   (USENIX ATC 2020), and [FaasCache](https://github.com/aFuerst/faascache-sim)'s
@@ -69,9 +72,13 @@ definitions.
 ## The baseline to beat
 
 The fixed 10-minute keep-alive yields a **50.3% cold-start rate at the
-75th-percentile application** (Shahrad et al., ATC 2020). The hybrid histogram
-policy improves substantially on that at equal or lower memory; the exact
-figure is [currently contradicted across secondary sources](docs/research/02-baselines.md#contradicted--resolve-before-quoting)
+75th-percentile application** (Shahrad et al., ATC 2020). **This simulator
+reproduces it: 50.00%** on the full released trace — the evidence that its
+semantics match the paper's ([`docs/simulator.md`](docs/simulator.md)).
+
+The hybrid histogram policy improves substantially on that at equal or lower
+memory; the exact figure is
+[currently contradicted across secondary sources](docs/research/02-baselines.md#contradicted--resolve-before-quoting)
 and is deliberately not quoted here until it is read off the paper.
 
 ## Quickstart
@@ -89,6 +96,16 @@ uv run prewarm cost profiles/aws-lambda-provisioned-concurrency.toml
 uv run prewarm cost profiles/aws-lambda-provisioned-concurrency.toml --hours 24
 ```
 
+Build the trace and replay it. Downloading the 145 MB archive is the only
+manual step; `ingest` refuses it unless its sha256 matches the pinned value.
+
+```bash
+curl -sSL --fail -o data/raw/azurefunctions_dataset2019.tar.xz \
+  https://github.com/Azure/AzurePublicDataset/releases/download/dataset-functions-2019/azurefunctions_dataset2019_azurefunctions-dataset2019.tar.xz
+uv run prewarm ingest                    # ~40 s, ~3 GB RAM
+uv run prewarm simulate --keep-alive 10  # ~1 s replay
+```
+
 Run every gate CI runs:
 
 ```bash
@@ -102,7 +119,14 @@ profiles/      platform cost profiles (TOML); every price carries a source URL
 src/prewarm/
   units.py     branded primitives - Usd, Seconds, Mebibytes, GiB-seconds
   cost.py      the cost model all policies are scored against
+  ingest.py    raw archive -> verified, sorted app-minute parquet + manifest
+  trace.py     the replayable Trace; every invariant checked at construction
+  policy.py    the Policy protocol, Windows, and the fixed keep-alive baseline
+  simulator.py vectorized replay: cold starts and wasted residency per app
+  report.py    per-app results -> percentiles and dollars
   cli.py       command-line entry point
+docs/
+  simulator.md      replay semantics, validation, determinism, limitations
 docs/research/
   01-datasets.md    Azure trace catalogue, schemas, licences, caveats
   02-baselines.md   prior art, the baseline algorithm, the novelty gap
@@ -115,11 +139,20 @@ tests/
 
 The project uses the public
 [Azure Functions traces](https://github.com/Azure/AzurePublicDataset)
-(CC-BY 4.0, no registration). `AzureFunctionsInvocationTrace2021` is primary —
-it is per-invocation, so idle times are exactly recoverable —
-with `AzureFunctionsDataset2019` as the secondary dataset for baseline
-comparability, since that is what the ATC 2020 paper used. Schemas, sizes and
-known caveats: [`docs/research/01-datasets.md`](docs/research/01-datasets.md).
+(CC-BY 4.0, no registration), both acquired and measured.
+
+**`AzureFunctionsDataset2019` is primary** — 46,412 functions across 17,577
+apps on day 1, which is the population that per-function heterogeneity claims
+need, and it is what the ATC 2020 paper used.
+**`AzureFunctionsInvocationTrace2021` is the validation set** — only 119 apps
+and 424 functions, but with exact per-invocation timestamps, so it can measure
+how much 2019's 1-minute binning distorts idle-time estimates.
+
+That ordering is the reverse of what the secondary literature implied; the
+2021 file is the small experimental subset, not the 20,809-app trace its
+documentation describes. Measured counts, schemas, checksums and the
+non-obvious extraction tooling: [`data/SOURCES.md`](data/SOURCES.md) and
+[`docs/research/01-datasets.md`](docs/research/01-datasets.md).
 
 Nothing under `data/` is committed. Everything is reproducible from its
 original source with a recorded checksum.
@@ -129,8 +162,8 @@ original source with a recorded checksum.
 | Phase | Deliverable | Gate |
 |---|---|---|
 | 0 | Cost model, research foundation, CI | **done** |
-| 1 | Trace ingest with checksums; idle-time reconstruction | replayed row counts match source |
-| 2 | Event-driven simulator | bit-identical replay under a fixed seed |
+| 1 | Trace ingest with checksums | **done** — totals match an independent measurement exactly |
+| 2 | Deterministic replay simulator | **done** — identical digests across independent rebuilds; reproduces the paper's 50.3% as 50.00% |
 | 3 | Fixed-TTL + hybrid histogram baselines | cold-start counts reproduce published figures |
 | 4 | Offline RL policy + doubly-robust off-policy evaluation | beats baselines with non-overlapping CIs |
 | 5 | Decision service with a non-ML safety shield | shadow-mode delta on held-out traces |
@@ -140,16 +173,20 @@ original source with a recorded checksum.
 Stated plainly, because a pre-alpha README that reads like a finished product
 is worthless:
 
-- No trace has been downloaded or ingested.
-- The simulator does not exist.
-- No baseline has been reimplemented or reproduced.
-- No policy has been trained, and no performance claim is made anywhere in
-  this repository.
+- Only the fixed keep-alive baseline exists. The hybrid histogram and
+  FaasCache baselines are not implemented.
+- No policy has been trained, and no claim that anything beats the baselines
+  is made anywhere in this repository.
+- The 2021 trace is acquired but not ingested; the binning-distortion study
+  it enables has not been run.
+- Dollar figures assume app-level residency, so they are a lower bound for
+  AWS's one-request-per-instance model. See
+  [known limitations](docs/simulator.md#known-limitations).
 - GCP Cloud Run idle pricing is not yet derived, so no Cloud Run profile ships.
 
-What *does* exist: a sourced cost model with the arithmetic shown, a
-contradiction in the secondary literature flagged rather than averaged over,
-and a repository where `make ci` is green.
+What *does* exist: a sourced cost model with the arithmetic shown, a verified
+and reproducible trace, a replay simulator that reproduces the paper's
+baseline, and a repository where `make ci` is green.
 
 ## Citing the inputs
 

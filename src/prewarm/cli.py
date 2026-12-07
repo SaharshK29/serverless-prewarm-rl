@@ -1,5 +1,6 @@
 """Command-line entry point for the prewarm toolkit."""
 
+import time
 import tomllib
 from pathlib import Path
 from typing import Annotated, Final
@@ -11,6 +12,11 @@ from rich.table import Table
 
 from prewarm import __version__
 from prewarm.cost import CostModel
+from prewarm.ingest import ChecksumMismatchError, ingest_azure2019
+from prewarm.policy import FixedKeepAlive
+from prewarm.report import Pricing, Summary, summarize
+from prewarm.simulator import simulate as replay
+from prewarm.trace import Trace, TraceInvariantError, load_trace
 from prewarm.units import SECONDS_PER_HOUR, Mebibytes, Seconds, Usd
 
 app = typer.Typer(
@@ -31,6 +37,12 @@ REFERENCE_REQUEST: Final = Seconds(0.1)
 
 # Below this, a price is indistinguishable from free and ratios are meaningless.
 NEGLIGIBLE_USD: Final = Usd(1e-12)
+
+DEFAULT_RAW: Final = Path("data/raw")
+DEFAULT_WORK: Final = Path("data/interim")
+DEFAULT_TRACE: Final = Path("data/processed/azure2019")
+DEFAULT_PROFILE: Final = Path("profiles/aws-lambda-provisioned-concurrency.toml")
+MILLISECONDS_PER_SECOND: Final = 1000.0
 
 
 def _load_profile(path: Path) -> CostModel:
@@ -82,3 +94,75 @@ def cost(
 
     console.print(table)
     console.print(f"[dim]prices sourced from {model.source_url}[/dim]")
+
+
+@app.command()
+def ingest(
+    raw: Annotated[Path, typer.Option(help="Directory holding the archive.")] = DEFAULT_RAW,
+    work: Annotated[
+        Path, typer.Option(help="Scratch directory for extraction.")
+    ] = DEFAULT_WORK,
+    out: Annotated[Path, typer.Option(help="Processed trace destination.")] = DEFAULT_TRACE,
+) -> None:
+    """Verify, extract and build the Azure Functions 2019 trace."""
+    try:
+        manifest = ingest_azure2019(raw, work, out)
+    except ChecksumMismatchError as exc:
+        console.print(f"[red]refusing to ingest unverified bytes[/red]: {exc}")
+        raise typer.Exit(code=1) from exc
+    except OSError as exc:
+        console.print(f"[red]cannot read the source archive[/red]: {exc}")
+        raise typer.Exit(code=1) from exc
+    console.print(manifest.model_dump_json(indent=2))
+
+
+def _load_trace(directory: Path) -> Trace:
+    """Load a processed trace, or exit with a message naming what is wrong."""
+    try:
+        return load_trace(directory)
+    except (OSError, ValidationError, TraceInvariantError) as exc:
+        console.print(f"[red]cannot load trace[/red] {directory}: {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+def _render(policy: str, summary: Summary, trace_digest: str) -> None:
+    """Print a summary as a two-column table."""
+    table = Table(title=f"{policy} on {summary.n_apps:,} apps")
+    table.add_column("Metric")
+    table.add_column("Value", justify="right")
+    pooled = 100.0 * summary.cold_starts / summary.invocations
+    table.add_row("invocations", f"{summary.invocations:,}")
+    table.add_row("cold starts (pooled)", f"{summary.cold_starts:,}  ({pooled:.3f}%)")
+    for percentile, pct in summary.cold_start_pct_by_app_percentile:
+        table.add_row(f"cold-start % of p{percentile} app", f"{pct:.2f}%")
+    table.add_row("wasted residency", f"{summary.wasted_gib_seconds:,.0f} GiB-s")
+    table.add_row("keep-warm spend", f"${summary.warm_usd:,.2f}")
+    table.add_row("cold-start latency cost", f"${summary.cold_start_usd:,.2f}")
+    table.add_row("total", f"${summary.total_usd:,.2f}")
+    console.print(table)
+    console.print(f"[dim]trace  {trace_digest}\nresult {summary.result_digest}[/dim]")
+
+
+@app.command()
+def simulate(
+    trace_dir: Annotated[
+        Path, typer.Argument(help="Processed trace directory.")
+    ] = DEFAULT_TRACE,
+    keep_alive: Annotated[int, typer.Option(min=0, help="Fixed keep-alive, minutes.")] = 10,
+    profile: Annotated[Path, typer.Option(help="Cost profile TOML.")] = DEFAULT_PROFILE,
+    cold_start_ms: Annotated[
+        float, typer.Option(min=0.0, help="Latency each cold start adds (AWS Python ~600).")
+    ] = 600.0,
+) -> None:
+    """Replay a fixed keep-alive policy over a trace and price the outcome."""
+    pricing = Pricing(
+        model=_load_profile(profile),
+        cold_start_latency=Seconds(cold_start_ms / MILLISECONDS_PER_SECOND),
+    )
+    trace = _load_trace(trace_dir)
+    policy = FixedKeepAlive(keep_alive=keep_alive)
+    started = time.perf_counter()
+    result = replay(trace, policy.decide(trace))
+    elapsed = time.perf_counter() - started
+    _render(policy.name, summarize(trace, result, pricing), trace.digest())
+    console.print(f"[dim]replayed {len(trace.app):,} events in {elapsed:.2f}s[/dim]")

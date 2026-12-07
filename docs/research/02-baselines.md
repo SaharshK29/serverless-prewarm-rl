@@ -85,6 +85,12 @@ policy achieves:
 only quotable number is the 50.3% baseline, plus the paper's qualitative claim
 of fewer cold starts at equal-or-lower memory.
 
+**Update 2026-12-07:** the 50.3% baseline is now independently reproduced —
+this project's simulator gives **50.00%** for the 75th-percentile app under a
+fixed 10-minute keep-alive on the full released 2019 trace
+(see [`../simulator.md`](../simulator.md)). That confirms the shared figure
+and the replay semantics; it does not settle the hybrid-policy contradiction.
+
 ## Prior art worth implementing as additional baselines
 
 | Policy | Venue | Mechanism | Code |

@@ -60,3 +60,44 @@ def test_cost_fails_when_a_price_is_missing(tmp_path: Path) -> None:
     result = runner.invoke(app, ["cost", str(incomplete)])
     # Then it exits non-zero instead of defaulting a price to zero
     assert result.exit_code == 1
+
+
+def test_simulate_reports_the_pooled_cold_start_rate(processed: Path) -> None:
+    # Given the synthetic trace: 20 invocations, of which a 10-minute keep-alive
+    # leaves 4 cold (a's first, b's first and post-1438-minute gap, c's first)
+    # When `prewarm simulate` replays it
+    result = runner.invoke(app, ["simulate", str(processed), "--profile", str(AWS_PROFILE)])
+    # Then it names the policy and reports 4 of 20 cold
+    assert result.exit_code == 0
+    assert "fixed-10min" in result.output
+    assert "(20.000%)" in result.output
+
+
+def test_simulate_fails_on_a_missing_trace(tmp_path: Path) -> None:
+    # Given a directory with no processed trace in it
+    # When `prewarm simulate` runs
+    result = runner.invoke(app, ["simulate", str(tmp_path), "--profile", str(AWS_PROFILE)])
+    # Then it exits non-zero rather than replaying nothing
+    assert result.exit_code == 1
+
+
+def test_ingest_refuses_an_archive_with_the_wrong_checksum(tmp_path: Path) -> None:
+    # Given an archive whose bytes differ from the pinned sha256
+    _ = (tmp_path / "azurefunctions_dataset2019.tar.xz").write_bytes(b"not the dataset")
+    # When `prewarm ingest` runs
+    result = runner.invoke(
+        app, ["ingest", "--raw", str(tmp_path), "--out", str(tmp_path / "o")]
+    )
+    # Then it refuses before extracting anything
+    assert result.exit_code == 1
+    assert not (tmp_path / "o").exists()
+
+
+def test_ingest_fails_when_the_archive_is_absent(tmp_path: Path) -> None:
+    # Given a raw directory with no archive
+    # When `prewarm ingest` runs
+    result = runner.invoke(
+        app, ["ingest", "--raw", str(tmp_path), "--out", str(tmp_path / "o")]
+    )
+    # Then it exits non-zero
+    assert result.exit_code == 1

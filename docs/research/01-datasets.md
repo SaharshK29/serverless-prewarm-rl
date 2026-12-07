@@ -5,19 +5,29 @@ primary document) and **Needs verification** (inferred, estimated, or
 contradicted across sources). Nothing from the second list may be cited in the
 README or a result until it is checked against the primary source.
 
-## Decision
+## Decision (revised 2026-12-07 after measuring both datasets)
 
-Build the simulator against **`AzureFunctionsInvocationTrace2021`** as primary,
-with **`AzureFunctionsDataset2019`** as the secondary, comparability dataset.
+Build against **`AzureFunctionsDataset2019`** as primary, with
+**`AzureFunctionsInvocationTrace2021`** as a high-resolution validation set.
 
-The 2019 dataset is what the canonical baseline paper used, so it is required
-for an apples-to-apples baseline comparison. But its invocation counts are
-binned **per minute**, which makes sub-minute idle times unrecoverable — and
-sub-minute behaviour is exactly where a keep-warm policy earns or loses.
-The 2021 trace is per-invocation with real timestamps, so idle-time
-distributions can be reconstructed exactly.
+**This reverses the decision made from secondary sources.** The original
+reasoning preferred the 2021 trace because it is per-invocation, so idle times
+are exactly recoverable, whereas 2019 is binned per minute. That reasoning was
+sound but weighed the wrong axis, because the published 2021 file turns out to
+contain **119 apps and 424 functions** — the small experimental subset, not the
+20,809-app production trace its documentation describes. The 2019 dataset has
+**46,412 functions across 17,577 apps on day 1 alone**, two orders of magnitude
+more.
 
-Plan: implement against 2021, reproduce the baseline on 2019, report both.
+Since the project's contribution depends on *per-function heterogeneity*, a
+424-function sample cannot support it. And the resolution objection is weaker
+than it first appeared: the baseline policy itself bins idle times into
+1-minute buckets, and keep-alive windows run from minutes to hours, so
+sub-minute precision is largely irrelevant to the decision being made. 2019 is
+also what the baseline paper used, which the reproduction in Phase 3 requires.
+
+Plan: implement against 2019; use 2021 to quantify how much 1-minute binning
+distorts idle-time estimates, which is itself a reportable result.
 
 ## Confirmed
 
@@ -74,14 +84,68 @@ than Python's stdlib. The ingest step must handle that and record a checksum.
 `AzureFunctionsBlobDataset2020` is blob-storage access traces, not invocation
 patterns. Irrelevant to keep-warm policy.
 
-## Needs verification
+## Measured, 2026-12-07
 
-| Claim | Source conflict | How to settle |
-|---|---|---|
-| 2019 dataset "50K+ functions" | One agent reported 50K+; the dataset README reportedly leaves function/app counts unspecified for confidentiality | Count distinct `HashFunction` after download |
-| 2019 uncompressed size 10–15 GB | Explicitly labelled an estimate; compressed is ~1.5 GB | Measure after download |
-| 2021 trace is 910M invocations / 20,809 apps | These figures likely describe the **full production trace**, while the published file is a sampled subset (~2.2M invocations / 119 apps). Both numbers appeared in one report | Count rows after download; read the dataset README |
-| Sampling rate of either dataset | Unpublished for confidentiality | Cannot be settled; treat all absolute counts as sample-relative |
+Every figure below was counted from the downloaded files, not read from a
+secondary source. Checksums in [`data/SOURCES.md`](../../data/SOURCES.md).
+
+### AzureFunctionsDataset2019
+
+| Property | Measured |
+|---|---|
+| Download size | 145 MB (`.tar.xz`) |
+| Uncompressed | **2.0 GB** (the 10–15 GB estimate was wrong) |
+| Files | 40 — 14 invocation, 14 duration, 12 memory |
+| Functions, day 1 | **46 412** |
+| Apps, day 1 | **17 577** |
+| Triggers, day 1 | timer 17 405, http 15 933, queue 6 924, orchestration 3 287, event 1 245, storage 949, others 669 |
+
+Headers confirmed exactly as documented, including the undocumented-in-summary
+detail that the invocation file is named `invocations_per_function_md.anon.dNN.csv`
+and leads with `HashOwner,HashApp,HashFunction,Trigger` before the 1440 minute
+columns.
+
+### AzureFunctionsInvocationTrace2021
+
+| Property | Measured |
+|---|---|
+| Download size | 18.4 MB (`.rar`) |
+| Uncompressed | 305 MB, single `.txt` |
+| Invocations | **1 980 951** |
+| Apps | **119** |
+| Functions | **424** |
+| Span | exactly 14.00 days; timestamps relative, starting at 0.067 s |
+| Mean duration | 3.35 s |
+
+**Resolved:** the "910M invocations / 20,809 apps" figure describes the full
+production trace, not the published file. The published file is the ~2M-row
+experimental subset. Treat any paper quoting the larger numbers as describing
+data that was never released.
+
+### Still unresolvable
+
+The sampling rate of either dataset is unpublished for confidentiality. All
+absolute counts are sample-relative and no result may be extrapolated to
+"Azure's whole fleet".
+
+## Extraction tooling (non-obvious)
+
+The 2021 `.rar` uses RAR 6.x compression with a 512 MB dictionary
+(`Method = v6:512M:m5`). **Two common extractors fail on it:**
+
+- `bsdtar` / libarchive 3.7.4 → `Declared dictionary size is not supported`
+- `7zz` / 7-Zip 26.06 → `ERROR: Unsupported Method`
+
+RARLAB's own `rar` cask is disabled in Homebrew (fails macOS Gatekeeper as of
+2026-09-01). What works is **`unar`** (The Unarchiver):
+
+```bash
+brew install unar
+unar -o data/interim -f data/raw/AzureFunctionsInvocationTraceForTwoWeeksJan2021.rar
+```
+
+This is worth documenting because every tutorial that touches this dataset
+assumes `unrar` is available, and on a current macOS it is not.
 
 ## Consequences for the design
 
