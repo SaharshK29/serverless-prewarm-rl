@@ -12,12 +12,14 @@ from rich.table import Table
 
 from prewarm import __version__
 from prewarm.cost import CostModel
+from prewarm.evaluate import compare_held_out
+from prewarm.hybrid import HistogramConfig, HybridHistogram
 from prewarm.ingest import ChecksumMismatchError, ingest_azure2019
-from prewarm.policy import FixedKeepAlive
+from prewarm.policy import FixedKeepAlive, Policy
 from prewarm.report import Pricing, Summary, summarize
 from prewarm.simulator import simulate as replay
 from prewarm.trace import Trace, TraceInvariantError, load_trace
-from prewarm.units import SECONDS_PER_HOUR, Mebibytes, Seconds, Usd
+from prewarm.units import MINUTES_PER_DAY, SECONDS_PER_HOUR, Mebibytes, Seconds, Usd
 
 app = typer.Typer(
     name="prewarm",
@@ -43,6 +45,12 @@ DEFAULT_WORK: Final = Path("data/interim")
 DEFAULT_TRACE: Final = Path("data/processed/azure2019")
 DEFAULT_PROFILE: Final = Path("profiles/aws-lambda-provisioned-concurrency.toml")
 MILLISECONDS_PER_SECOND: Final = 1000.0
+
+# The policies `compare` scores. The first is the reference for relative waste.
+COMPARED: Final[tuple[Policy, ...]] = (
+    *(FixedKeepAlive(keep_alive=k) for k in (10, 20, 60, 120, 240)),
+    *(HybridHistogram(HistogramConfig(range_minutes=r)) for r in (60, 120, 180, 240)),
+)
 
 
 def _load_profile(path: Path) -> CostModel:
@@ -116,10 +124,11 @@ def ingest(
     console.print(manifest.model_dump_json(indent=2))
 
 
-def _load_trace(directory: Path) -> Trace:
-    """Load a processed trace, or exit with a message naming what is wrong."""
+def _load_trace(directory: Path, days: int | None) -> Trace:
+    """Load a trace, or its first `days`, or exit with a message naming what is wrong."""
     try:
-        return load_trace(directory)
+        trace = load_trace(directory)
+        return trace if days is None else trace.first(days * MINUTES_PER_DAY)
     except (OSError, ValidationError, TraceInvariantError) as exc:
         console.print(f"[red]cannot load trace[/red] {directory}: {exc}")
         raise typer.Exit(code=1) from exc
@@ -153,16 +162,102 @@ def simulate(
     cold_start_ms: Annotated[
         float, typer.Option(min=0.0, help="Latency each cold start adds (AWS Python ~600).")
     ] = 600.0,
+    days: Annotated[
+        int | None, typer.Option(min=1, help="Replay only the first N days.")
+    ] = None,
 ) -> None:
     """Replay a fixed keep-alive policy over a trace and price the outcome."""
     pricing = Pricing(
         model=_load_profile(profile),
         cold_start_latency=Seconds(cold_start_ms / MILLISECONDS_PER_SECOND),
     )
-    trace = _load_trace(trace_dir)
+    trace = _load_trace(trace_dir, days)
     policy = FixedKeepAlive(keep_alive=keep_alive)
     started = time.perf_counter()
     result = replay(trace, policy.decide(trace))
     elapsed = time.perf_counter() - started
     _render(policy.name, summarize(trace, result, pricing), trace.digest())
     console.print(f"[dim]replayed {len(trace.app):,} events in {elapsed:.2f}s[/dim]")
+
+
+@app.command()
+def compare(
+    trace_dir: Annotated[
+        Path, typer.Argument(help="Processed trace directory.")
+    ] = DEFAULT_TRACE,
+    profile: Annotated[Path, typer.Option(help="Cost profile TOML.")] = DEFAULT_PROFILE,
+    cold_start_ms: Annotated[
+        float, typer.Option(min=0.0, help="Latency each cold start adds (AWS Python ~600).")
+    ] = 600.0,
+    days: Annotated[
+        int, typer.Option(min=1, help="First N days; the ATC 2020 paper used 7.")
+    ] = 7,
+) -> None:
+    """Score every baseline on the same trace with the same metrics."""
+    pricing = Pricing(
+        model=_load_profile(profile),
+        cold_start_latency=Seconds(cold_start_ms / MILLISECONDS_PER_SECOND),
+    )
+    trace = _load_trace(trace_dir, days)
+    summaries = [
+        (policy.name, summarize(trace, replay(trace, policy.decide(trace)), pricing))
+        for policy in COMPARED
+    ]
+    reference = summaries[0][1].wasted_app_minutes
+
+    table = Table(title=f"{trace.n_apps:,} apps over {trace.horizon / MINUTES_PER_DAY:g} days")
+    table.add_column("Policy")
+    for heading in ("Cold starts", "p75 app", "Always cold", "Waste", "Total"):
+        table.add_column(heading, justify="right")
+    for name, summary in summaries:
+        table.add_row(
+            name,
+            f"{summary.cold_starts:,}",
+            f"{dict(summary.cold_start_pct_by_app_percentile)[75]:.2f}%",
+            f"{summary.always_cold_app_pct:.2f}%",
+            f"{100.0 * summary.wasted_app_minutes / reference:.1f}%" if reference else "n/a",
+            f"${summary.total_usd:,.0f}",
+        )
+    console.print(table)
+    console.print(f"[dim]waste is app-minutes relative to {COMPARED[0].name}[/dim]")
+    console.print(f"[dim]trace  {trace.digest()}[/dim]")
+
+
+@app.command()
+def evaluate(
+    trace_dir: Annotated[
+        Path, typer.Argument(help="Processed trace directory.")
+    ] = DEFAULT_TRACE,
+    profile: Annotated[Path, typer.Option(help="Cost profile TOML.")] = DEFAULT_PROFILE,
+    cold_start_ms: Annotated[
+        float, typer.Option(min=0.0, help="Latency each cold start adds (AWS Python ~600).")
+    ] = 600.0,
+    train_days: Annotated[
+        int, typer.Option(min=1, help="Fit on the first N days, score on the rest.")
+    ] = 7,
+) -> None:
+    """Score the learned policy on held-out days, across latency valuations."""
+    pricing = Pricing(
+        model=_load_profile(profile),
+        cold_start_latency=Seconds(cold_start_ms / MILLISECONDS_PER_SECOND),
+    )
+    trace = _load_trace(trace_dir, None)
+    split = train_days * MINUTES_PER_DAY
+    if split >= trace.horizon:
+        console.print(f"[red]no days left to score[/red] after {train_days} training days")
+        raise typer.Exit(code=1)
+    for comparison in compare_held_out(trace, split, pricing):
+        table = Table(title=f"${comparison.usd_per_cold_start_second:g} per cold-start second")
+        table.add_column("Policy")
+        for heading in ("Cost", "Cold starts", "p75 app", "Learned saves (95% CI)"):
+            table.add_column(heading, justify="right")
+        for score in comparison.scores:
+            saving = score.learned_saving_pct
+            table.add_row(
+                score.policy,
+                f"${score.usd:,.0f}",
+                f"{score.cold_starts:,}",
+                f"{score.p75_cold_pct:.2f}%",
+                f"{saving.estimate:.1f}% [{saving.low:.1f}, {saving.high:.1f}]",
+            )
+        console.print(table)

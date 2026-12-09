@@ -90,3 +90,30 @@ def test_digest_is_stable_and_sensitive_to_content() -> None:
     # Then equal content hashes equal, and any change is detected
     assert a.digest() == b.digest()
     assert a.digest() != c.digest()
+
+
+def test_first_keeps_only_events_before_the_cut_and_renumbers_apps() -> None:
+    # Given three apps, the middle one active only after minute 50
+    trace = Trace(
+        app=np.array([0, 0, 1, 2], dtype=np.int32),
+        minute=np.array([0, 50, 60, 49], dtype=np.int32),
+        count=np.array([1, 2, 3, 4], dtype=np.int64),
+        memory_mb=np.array([128.0, 256.0, 512.0]),
+        horizon=100,
+    )
+    # When cut to the first 50 minutes
+    cut = trace.first(50)
+    # Then minute 50 is excluded, app 1 is gone, and app 2 keeps its own memory
+    assert cut.app.tolist() == [0, 1]
+    assert cut.minute.tolist() == [0, 49]
+    assert cut.count.tolist() == [1, 4]
+    assert cut.memory_mb.tolist() == [128.0, 512.0]
+    assert cut.horizon == 50
+
+
+def test_first_beyond_the_horizon_is_the_whole_trace() -> None:
+    # Given a 100-minute trace
+    trace = make(app=[0], minute=[5], count=[1])
+    # When cut to more minutes than it has
+    # Then nothing changes, since silence past the data was never observed
+    assert trace.first(500) is trace

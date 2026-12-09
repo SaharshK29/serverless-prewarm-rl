@@ -35,6 +35,8 @@ class Summary:
     invocations: int
     cold_starts: int
     cold_start_pct_by_app_percentile: tuple[tuple[int, float], ...]
+    always_cold_app_pct: float
+    wasted_app_minutes: int
     wasted_gib_seconds: float
     warm_usd: Usd
     cold_start_usd: Usd
@@ -52,6 +54,7 @@ def summarize(trace: Trace, result: SimulationResult, pricing: Pricing) -> Summa
     wasted_seconds = result.wasted_minutes * SECONDS_PER_MINUTE
     gib_seconds = float(np.sum(trace.memory_mb / MEBIBYTES_PER_GIBIBYTE * wasted_seconds))
     cold_starts = int(np.sum(result.cold_starts))
+    always_cold = int(np.count_nonzero(result.cold_starts >= result.invocations))
     return Summary(
         n_apps=trace.n_apps,
         invocations=int(np.sum(result.invocations)),
@@ -59,6 +62,8 @@ def summarize(trace: Trace, result: SimulationResult, pricing: Pricing) -> Summa
         cold_start_pct_by_app_percentile=tuple(
             (p, float(np.percentile(cold_pct, p))) for p in APP_PERCENTILES
         ),
+        always_cold_app_pct=100.0 * always_cold / trace.n_apps,
+        wasted_app_minutes=int(np.sum(result.wasted_minutes)),
         wasted_gib_seconds=gib_seconds,
         warm_usd=Usd(gib_seconds * pricing.model.usd_per_warm_gib_second),
         cold_start_usd=Usd(

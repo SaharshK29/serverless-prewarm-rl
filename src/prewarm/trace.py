@@ -106,6 +106,29 @@ class Trace:
         """Number of distinct apps."""
         return len(self.memory_mb)
 
+    def starts(self) -> NDArray[np.int64]:
+        """Return each app's first event index, then the number of events."""
+        return np.searchsorted(self.app, np.arange(self.n_apps + 1, dtype=np.int32)).astype(
+            np.int64
+        )
+
+    def first(self, minutes: int) -> "Trace":
+        """Return the trace as if recording had stopped after `minutes`.
+
+        Apps with no event before the cut are dropped and the rest renumbered.
+        """
+        if minutes >= self.horizon:
+            return self
+        kept = self.minute < minutes
+        apps, renumbered = np.unique(self.app[kept], return_inverse=True)
+        return Trace(
+            app=renumbered.astype(np.int32),
+            minute=self.minute[kept],
+            count=self.count[kept],
+            memory_mb=self.memory_mb[apps],
+            horizon=minutes,
+        )
+
     def digest(self) -> str:
         """Return a sha256 over every array and the horizon, for replay identity."""
         h = hashlib.sha256(str(self.horizon).encode())
