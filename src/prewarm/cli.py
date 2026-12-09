@@ -12,6 +12,7 @@ from rich.table import Table
 
 from prewarm import __version__
 from prewarm.cost import CostModel
+from prewarm.evaluate import compare_held_out
 from prewarm.hybrid import HistogramConfig, HybridHistogram
 from prewarm.ingest import ChecksumMismatchError, ingest_azure2019
 from prewarm.policy import FixedKeepAlive, Policy
@@ -220,3 +221,43 @@ def compare(
     console.print(table)
     console.print(f"[dim]waste is app-minutes relative to {COMPARED[0].name}[/dim]")
     console.print(f"[dim]trace  {trace.digest()}[/dim]")
+
+
+@app.command()
+def evaluate(
+    trace_dir: Annotated[
+        Path, typer.Argument(help="Processed trace directory.")
+    ] = DEFAULT_TRACE,
+    profile: Annotated[Path, typer.Option(help="Cost profile TOML.")] = DEFAULT_PROFILE,
+    cold_start_ms: Annotated[
+        float, typer.Option(min=0.0, help="Latency each cold start adds (AWS Python ~600).")
+    ] = 600.0,
+    train_days: Annotated[
+        int, typer.Option(min=1, help="Fit on the first N days, score on the rest.")
+    ] = 7,
+) -> None:
+    """Score the learned policy on held-out days, across latency valuations."""
+    pricing = Pricing(
+        model=_load_profile(profile),
+        cold_start_latency=Seconds(cold_start_ms / MILLISECONDS_PER_SECOND),
+    )
+    trace = _load_trace(trace_dir, None)
+    split = train_days * MINUTES_PER_DAY
+    if split >= trace.horizon:
+        console.print(f"[red]no days left to score[/red] after {train_days} training days")
+        raise typer.Exit(code=1)
+    for comparison in compare_held_out(trace, split, pricing):
+        table = Table(title=f"${comparison.usd_per_cold_start_second:g} per cold-start second")
+        table.add_column("Policy")
+        for heading in ("Cost", "Cold starts", "p75 app", "Learned saves (95% CI)"):
+            table.add_column(heading, justify="right")
+        for score in comparison.scores:
+            saving = score.learned_saving_pct
+            table.add_row(
+                score.policy,
+                f"${score.usd:,.0f}",
+                f"{score.cold_starts:,}",
+                f"{score.p75_cold_pct:.2f}%",
+                f"{saving.estimate:.1f}% [{saving.low:.1f}, {saving.high:.1f}]",
+            )
+        console.print(table)

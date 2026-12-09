@@ -106,6 +106,12 @@ class Trace:
         """Number of distinct apps."""
         return len(self.memory_mb)
 
+    def starts(self) -> NDArray[np.int64]:
+        """Return each app's first event index, then the number of events."""
+        return np.searchsorted(self.app, np.arange(self.n_apps + 1, dtype=np.int32)).astype(
+            np.int64
+        )
+
     def first(self, minutes: int) -> "Trace":
         """Return the trace as if recording had stopped after `minutes`.
 

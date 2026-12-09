@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from prewarm.policy import FixedKeepAlive, Windows, WindowsDefect, WindowsShapeError
-from prewarm.simulator import simulate
+from prewarm.simulator import Scoring, simulate
 from prewarm.trace import Trace
 
 
@@ -151,3 +151,47 @@ def test_negative_windows_are_rejected() -> None:
         _ = windows(pre_warm=[0], keep_alive=[-1])
     # Then they are rejected, since negative residency is meaningless
     assert caught.value.defect is WindowsDefect.NEGATIVE
+
+
+def strict(gap: int, pre_warm: int, keep_alive: int) -> tuple[int, int]:
+    """Return (second arrival is cold, waste before it) for one gap under strict rules."""
+    trace = make(app=[0, 0], minute=[0, gap], count=[1, 1], horizon=gap + 1)
+    result = simulate(trace, windows([pre_warm] * 2, [keep_alive] * 2), Scoring(strict=True))
+    # The first arrival is always cold and the last event always wastes 1 minute.
+    return int(result.cold_starts.item(0)) - 1, int(result.wasted_minutes.item(0)) - 1
+
+
+@pytest.mark.parametrize(
+    ("gap", "pre_warm", "keep_alive", "expected"),
+    [
+        (1, 1, 0, (1, 1)),  # the minute-binning exploit: no longer warm, nor free
+        (1, 0, 2, (0, 1)),
+        (10, 0, 10, (1, 10)),  # could really be 10.9 minutes
+        (10, 0, 11, (0, 10)),
+        (60, 60, 2, (1, 1)),  # could really arrive at 59.1, before the reload
+        (60, 59, 2, (0, 2)),
+        (60, 70, 5, (1, 1)),  # arrives before the reload
+        (60, 20, 5, (1, 6)),  # arrives after the unload
+        (5, 0, 0, (1, 1)),  # never less than the first minute
+    ],
+)
+def test_strict_rules_credit_only_certain_hits(
+    gap: int, pre_warm: int, keep_alive: int, expected: tuple[int, int]
+) -> None:
+    # Given two invocations `gap` minutes apart
+    # When replayed under strict rules
+    # Then the second is warm only if loaded for all of (gap - 1, gap + 1)
+    assert strict(gap, pre_warm, keep_alive) == expected
+
+
+def test_only_events_from_the_scoring_start_are_charged() -> None:
+    # Given an app at minutes 0, 5 and 20, and one seen only at minute 1
+    trace = make(app=[0, 0, 0, 1], minute=[0, 5, 20, 1], count=[3, 1, 2, 4])
+    # When only minutes from 5 on are scored
+    result = simulate(
+        trace, FixedKeepAlive(keep_alive=10).decide(trace), Scoring(scored_from=5)
+    )
+    # Then minute 5 is still warm thanks to minute 0, which itself is free
+    assert result.invocations.tolist() == [3, 0]
+    assert result.cold_starts.tolist() == [1, 0]
+    assert result.wasted_minutes.tolist() == [20, 0]

@@ -123,3 +123,25 @@ def test_compare_scores_fixed_and_hybrid_policies_together(processed: Path) -> N
     assert result.exit_code == 0
     assert "hybrid-240min" in result.output
     assert "100.0%" in result.output
+
+
+def test_evaluate_refuses_to_train_on_every_day(processed: Path) -> None:
+    # Given the two-day synthetic trace
+    # When both days are claimed for training
+    result = runner.invoke(
+        app, ["evaluate", str(processed), "--profile", str(AWS_PROFILE), "--train-days", "2"]
+    )
+    # Then it exits non-zero, since nothing would be held out
+    assert result.exit_code == 1
+
+
+def test_evaluate_reports_savings_on_the_held_out_day(processed: Path) -> None:
+    # Given the two-day synthetic trace
+    # When the first day trains and the second scores
+    result = runner.invoke(
+        app, ["evaluate", str(processed), "--profile", str(AWS_PROFILE), "--train-days", "1"]
+    )
+    # Then the learned policy and its baselines are reported
+    assert result.exit_code == 0
+    assert "learned" in result.output
+    assert "break-even" in result.output

@@ -10,8 +10,8 @@ keep-alive baselines under an explicit dollar cost model.
 
 > **Status: pre-alpha.** Ingest, a deterministic replay simulator, and the
 > fixed and hybrid-histogram baselines work on the full Azure 2019 trace and
-> land close to the published figures. The learned policy is not written yet.
-> See [Roadmap](#roadmap) and
+> land close to the published figures. A learned policy beats cost-tuned
+> baselines on a held-out week. Nothing has run on a live platform. See [Roadmap](#roadmap) and
 > [What is not yet true](#what-is-not-yet-true).
 
 ## The problem
@@ -53,9 +53,9 @@ A reproducible harness plus a learned policy:
   (USENIX ATC 2020), and [FaasCache](https://github.com/aFuerst/faascache-sim)'s
   caching formulation — all scored under one cost model with one metric
   definition.
-- **An offline-RL policy with off-policy evaluation.** Trained on logged
-  traces, with doubly-robust estimates and confidence intervals produced
-  *before* any claim of improvement.
+- **A policy learned offline.** Trained on logged traces and scored by exact
+  replay on held-out ones, with confidence intervals produced *before* any
+  claim of improvement.
 - **An explicit, sourced cost model.** `CostModel.source_url` is a required
   field. A price without a published rate card behind it does not load.
 
@@ -86,6 +86,18 @@ reproduce: [`docs/hybrid-histogram.md`](docs/hybrid-histogram.md).
 > **Correction.** This README previously claimed a 50.00% match to the paper's
 > 50.3%. That run used both weeks of the trace; the paper used one.
 
+## The learned policy
+
+Trained on week 1 and scored on week 2, it costs **13% to 26% less than the
+cheapest tuned baseline** at each of seven latency valuations from $0.0001 to
+$0.1 per cold-start second.
+
+That is a platform operator's saving, not an AWS customer's: AWS bills
+provisioned concurrency in five-minute blocks. It also turned out not to need
+reinforcement learning, because keeping an app warm does not change when
+requests arrive. Results, caveats and ablations:
+[`docs/learned-policy.md`](docs/learned-policy.md).
+
 ## Quickstart
 
 ```bash
@@ -110,6 +122,7 @@ curl -sSL --fail -o data/raw/azurefunctions_dataset2019.tar.xz \
 uv run prewarm ingest                    # ~40 s, ~3 GB RAM
 uv run prewarm simulate --keep-alive 10  # ~1 s replay
 uv run prewarm compare                   # every baseline, week 1
+uv run prewarm evaluate                  # learned policy, held-out week 2 (slow)
 ```
 
 Run every gate CI runs:
@@ -129,12 +142,16 @@ src/prewarm/
   trace.py     the replayable Trace; every invariant checked at construction
   policy.py    the Policy protocol, Windows, and the fixed keep-alive baseline
   hybrid.py    the hybrid histogram baseline (compiled with numba)
+  learned.py   next-gap prediction plus the exact cheapest window
+  evaluate.py  held-out comparison with bootstrap intervals
+  arrays.py    array types for the compiled kernels
   simulator.py vectorized replay: cold starts and wasted residency per app
   report.py    per-app results -> percentiles and dollars
   cli.py       command-line entry point
 docs/
   simulator.md         replay semantics, validation, determinism, limitations
   hybrid-histogram.md  hybrid baseline: reproduction, open choices, limitations
+  learned-policy.md    learned policy: held-out result, ablations, caveats
 docs/research/
   01-datasets.md    Azure trace catalogue, schemas, licences, caveats
   02-baselines.md   prior art, the baseline algorithm, the novelty gap
@@ -173,7 +190,7 @@ original source with a recorded checksum.
 | 1 | Trace ingest with checksums | **done** — totals match an independent measurement exactly |
 | 2 | Deterministic replay simulator | **done** — identical digests across independent rebuilds |
 | 3 | Fixed-TTL + hybrid histogram baselines | **done, without ARIMA** — most published figures reproduce closely; [two do not](docs/hybrid-histogram.md#reproduction) |
-| 4 | Offline RL policy + doubly-robust off-policy evaluation | beats baselines with non-overlapping CIs |
+| 4 | Learned policy, held-out evaluation | **done** — paired 95% CIs exclude zero against every baseline; exact replay [replaced RL and off-policy estimation](docs/learned-policy.md#it-is-not-reinforcement-learning) |
 | 5 | Decision service with a non-ML safety shield | shadow-mode delta on held-out traces |
 
 ## What is not yet true
@@ -183,8 +200,8 @@ is worthless:
 
 - The hybrid histogram baseline has no ARIMA component, and the FaasCache
   baseline is not implemented.
-- No policy has been trained, and no claim that anything beats the baselines
-  is made anywhere in this repository.
+- The learned policy has been scored on one held-out week of one trace, in
+  simulation only.
 - The 2021 trace is acquired but not ingested; the binning-distortion study
   it enables has not been run.
 - Dollar figures assume app-level residency, so they are a lower bound for

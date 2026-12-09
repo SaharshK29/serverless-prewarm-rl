@@ -18,36 +18,17 @@ floating-point rounding.
 """
 
 from dataclasses import dataclass
-from typing import Final, NamedTuple, Protocol
+from typing import Final, NamedTuple
 
 import numpy as np
 from numba import njit
 from numpy.typing import NDArray
 
+from prewarm.arrays import IntVector
 from prewarm.policy import Windows
 from prewarm.trace import Trace
 
 PERCENT: Final = 100
-
-
-class IntVector(Protocol):
-    """An integer array as the kernel sees it; numpy types its elements as Any."""
-
-    def __len__(self) -> int:
-        """Return the number of elements."""
-        ...
-
-    def __getitem__(self, index: int, /) -> int:
-        """Read one element."""
-        ...
-
-    def __setitem__(self, index: int, value: int, /) -> None:
-        """Write one element."""
-        ...
-
-    def fill(self, value: int, /) -> None:
-        """Set every element."""
-        ...
 
 
 class HistogramConfig(NamedTuple):

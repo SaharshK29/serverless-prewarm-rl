@@ -22,6 +22,10 @@ These are locked by hand-computed tests in `tests/test_simulator.py`.
 
 A fixed keep-alive of *k* minutes is the case `pre_warm = 0`, `keep_alive = k`.
 
+These are the paper's rules. Learned policies are scored under
+[stricter ones](learned-policy.md#strict-scoring), which minute binning cannot
+flatter.
+
 ## Validation against the paper
 
 Fixed keep-alive on the first week of the 2019 trace, the window the paper
