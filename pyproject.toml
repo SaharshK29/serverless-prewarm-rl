@@ -1,7 +1,7 @@
 [project]
 name = "prewarm"
 version = "0.1.0"
-description = "Learned keep-warm control for serverless functions: offline RL on real Azure Functions traces."
+description = "Cost-optimal keep-warm windows for serverless functions, learned from production traces."
 readme = "README.md"
 requires-python = ">=3.13"
 license = "MIT"
@@ -13,8 +13,8 @@ keywords = [
     "cold-start",
     "keep-alive",
     "autoscaling",
-    "reinforcement-learning",
-    "offline-rl",
+    "cost-optimization",
+    "trace-replay",
 ]
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",

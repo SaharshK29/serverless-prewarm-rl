@@ -1,7 +1,7 @@
-"""Learned keep-warm control for serverless functions.
+"""Cost-optimal keep-warm windows for serverless functions.
 
-Offline reinforcement learning on real production invocation traces, scored
-against published keep-alive baselines under an explicit dollar cost model.
+Learned from production invocation traces, and scored against published
+keep-alive baselines under an explicit dollar cost model.
 """
 
 from typing import Final
