@@ -145,3 +145,25 @@ def test_evaluate_reports_savings_on_the_held_out_day(processed: Path) -> None:
     assert result.exit_code == 0
     assert "learned" in result.output
     assert "break-even" in result.output
+
+
+def test_pool_refuses_to_train_on_every_day(processed: Path) -> None:
+    # Given the two-day synthetic trace, when both days are claimed for training
+    result = runner.invoke(
+        app, ["pool", "1", "--trace-dir", str(processed), "--train-days", "2"]
+    )
+    # Then it exits non-zero, since nothing would be held out
+    assert result.exit_code == 1
+
+
+def test_pool_scores_every_policy_for_each_pool_size(processed: Path) -> None:
+    # Given the two-day synthetic trace, when two pool sizes are scored on day 2
+    result = runner.invoke(
+        app, ["pool", "0.1", "10", "--trace-dir", str(processed), "--train-days", "1"]
+    )
+    # Then each pool gets a table with the learned policy, FaasCache and the bound
+    assert result.exit_code == 0
+    assert "0.1 GiB pool" in result.output
+    assert "10 GiB pool" in result.output
+    assert "FaasCache" in result.output
+    assert "Belady" in result.output

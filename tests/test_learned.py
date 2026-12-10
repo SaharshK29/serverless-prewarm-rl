@@ -10,8 +10,10 @@ from prewarm.learned import (
     BreakEven,
     GapPrior,
     LearnedWindows,
+    ShadowPriced,
     best_window,
     break_even_minutes,
+    keep_value,
 )
 from prewarm.report import Pricing
 from prewarm.trace import Trace
@@ -134,3 +136,29 @@ def test_break_even_is_the_idle_time_worth_one_cold_start() -> None:
     # Then it holds for 10 minutes, plus the one strict rules need to count minute 10
     assert break_even_minutes(trace, PRICING).tolist() == pytest.approx([10.0])
     assert windows.keep_alive.tolist() == [11]
+
+
+def test_keep_value_is_the_hit_chance_per_loaded_minute() -> None:
+    # Given an app certain to return after 5 minutes
+    history = np.zeros(NEVER + 1)
+    history[5] = 1.0
+    # Then a 10-minute keep-alive always hits and holds memory for 10 minutes
+    assert keep_value(history, NO_PRIOR, 0.0, 0, 10) == pytest.approx(0.1)
+    # And a window that ends before the return, or never loads, is worth nothing
+    assert keep_value(history, NO_PRIOR, 0.0, 0, 5) == 0.0
+    assert keep_value(history, NO_PRIOR, 0.0, 0, 0) == 0.0
+
+
+def test_a_shadow_price_acts_as_a_break_even_time_per_gib() -> None:
+    # Given 1 GiB apps, where 10 GiB-minutes per cold start means breaking even at 10 minutes
+    trace = make([0, 0, 0, 0, 1, 1, 1], [0, 7, 14, 21, 3, 50, 400])
+    prior = GapPrior.fit(trace)
+    priced = LearnedWindows(prior, PRICING).decide(trace)
+    shadow = ShadowPriced(prior, gib_minutes=10.0)
+    windows, value = shadow.decide_with_value(trace)
+    # Then the windows match the dollar-priced policy, with or without values
+    np.testing.assert_array_equal(windows.pre_warm, priced.pre_warm)
+    np.testing.assert_array_equal(windows.keep_alive, priced.keep_alive)
+    np.testing.assert_array_equal(shadow.decide(trace).keep_alive, priced.keep_alive)
+    assert shadow.name == "learned K=10"
+    assert np.all((value >= 0.0) & (value <= 1.0))

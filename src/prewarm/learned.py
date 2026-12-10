@@ -50,6 +50,7 @@ RETENTION: Final = 0.999
 """How much of an old gap's weight survives each newer one."""
 
 RESCALE_ABOVE: Final = 1e12
+EMPTY: Final = np.zeros(0)
 
 
 # Coverage cannot trace compiled code; tests/test_learned.py checks behaviour.
@@ -101,15 +102,47 @@ def best_window(
     return (0, unload) if reload == 1 else (reload, unload - reload)
 
 
+@njit
+def keep_value(
+    history: FloatVector,
+    prior: FloatVector,
+    prior_weight: float,
+    pre_warm: int,
+    keep_alive: int,
+) -> float:  # pragma: no cover
+    """Return the chance a window catches the next gap, per minute it holds memory.
+
+    This ranks loaded apps for eviction: the lowest value buys the fewest warm
+    starts with the memory it occupies. A window that never loads is worth 0.
+    """
+    reload = max(pre_warm, 1)
+    unload = pre_warm + keep_alive
+    if unload <= reload:
+        return 0.0
+    total = 0.0
+    for b in range(NEVER + 1):
+        total += history[b] + prior_weight * prior[b]
+    hit = 0.0
+    for b in range(NEVER):
+        edge = EDGES[b]
+        if (reload == 1 or edge > reload) and edge < unload:
+            hit += (history[b] + prior_weight * prior[b]) / total
+    return hit / (unload - reload + 1)
+
+
 @njit(parallel=True)
-def _decide(
+def _decide(  # noqa: PLR0913, PLR0917
     starts: IntVector,
     minute: IntVector,
     bin_of: IntVector,
     prior: FloatVector,
     break_even: FloatVector,
+    value: FloatVector,
 ) -> tuple[NDArray[np.int32], NDArray[np.int32]]:  # pragma: no cover
-    """Decide after every event. Apps are independent, so they run in parallel."""
+    """Decide after every event. Apps are independent, so they run in parallel.
+
+    `value` is filled with each window's `keep_value` unless it is empty.
+    """
     pre_warm = np.zeros(len(minute), dtype=np.int32)
     keep_alive = np.zeros(len(minute), dtype=np.int32)
     for a in prange(len(starts) - 1):
@@ -123,9 +156,10 @@ def _decide(
                 if newest > RESCALE_ABOVE:
                     history /= newest
                     newest = 1.0
-            pre_warm[i], keep_alive[i] = best_window(
-                history, prior, PRIOR_WEIGHT * newest, break_even[a]
-            )
+            wait, keep = best_window(history, prior, PRIOR_WEIGHT * newest, break_even[a])
+            pre_warm[i], keep_alive[i] = wait, keep
+            if len(value):
+                value[i] = keep_value(history, prior, PRIOR_WEIGHT * newest, wait, keep)
     return pre_warm, keep_alive
 
 
@@ -159,6 +193,16 @@ class GapPrior:
         return cls(probability=probability / trace.n_apps)
 
 
+def _learned(
+    trace: Trace, prior: GapPrior, break_even: NDArray[np.float64], value: FloatVector = EMPTY
+) -> Windows:
+    """Return learned windows at per-app break-even times, filling `value` if not empty."""
+    pre_warm, keep_alive = _decide(
+        trace.starts(), trace.minute, _bin_of_gap(trace), prior.probability, break_even, value
+    )
+    return Windows(pre_warm=pre_warm, keep_alive=keep_alive)
+
+
 @dataclass(frozen=True, slots=True)
 class LearnedWindows:
     """Cost-optimal windows under the predicted distribution of the next gap."""
@@ -173,14 +217,7 @@ class LearnedWindows:
 
     def decide(self, trace: Trace) -> Windows:
         """Emit causal windows: event i sees only its own app's events up to i."""
-        pre_warm, keep_alive = _decide(
-            trace.starts(),
-            trace.minute,
-            _bin_of_gap(trace),
-            self.prior.probability,
-            break_even_minutes(trace, self.pricing),
-        )
-        return Windows(pre_warm=pre_warm, keep_alive=keep_alive)
+        return _learned(trace, self.prior, break_even_minutes(trace, self.pricing))
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,3 +245,33 @@ class BreakEven:
             pre_warm=np.zeros(len(trace.app), dtype=np.int32),
             keep_alive=minutes.astype(np.int32)[trace.app],
         )
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowPriced:
+    """Learned windows for a fixed memory pool, where memory has no list price.
+
+    A cold start is taken to be worth `gib_minutes` of residency, so an app of m
+    GiB breaks even after gib_minutes / m idle minutes. The right value depends
+    on how scarce memory is, so it is tuned per pool size.
+    """
+
+    prior: GapPrior
+    gib_minutes: float
+
+    @property
+    def name(self) -> str:
+        """Stable identifier used in reports."""
+        return f"learned K={self.gib_minutes:g}"
+
+    def decide(self, trace: Trace) -> Windows:
+        """Emit causal windows, as `LearnedWindows` does."""
+        return _learned(trace, self.prior, self._break_even(trace))
+
+    def decide_with_value(self, trace: Trace) -> tuple[Windows, NDArray[np.float64]]:
+        """Emit the same windows plus each one's `keep_value`, an eviction priority."""
+        value = np.zeros(len(trace.app))
+        return _learned(trace, self.prior, self._break_even(trace), value), value
+
+    def _break_even(self, trace: Trace) -> NDArray[np.float64]:
+        return self.gib_minutes / (trace.memory_mb / MEBIBYTES_PER_GIBIBYTE)

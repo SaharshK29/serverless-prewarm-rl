@@ -40,6 +40,21 @@ minimizes total cost, not cold starts: at valuations up to $0.001/s, the
 75th-percentile app sees more cold starts than under the published hybrid
 policy.
 
+### With a shared memory limit
+
+When all apps share one memory pool, keeping one warm can evict another.
+Pricing memory by how scarce it is, with the price and eviction rule tuned on
+week 1, cuts week-2 cold starts against the best baseline at every pool size:
+
+| Pool | Learned | Best baseline | Cut (95% CI) |
+|---|---|---|---|
+| 1,000 GiB | 4,588,359 | 7,373,601, hybrid + LRU | 37.8% [36.5, 39.1] |
+| 1,500 GiB | 341,033 | 840,002, hybrid + LRU | 59.4% [57.5, 61.3] |
+| 2,200 GiB | 39,243 | 50,642, keep forever + LRU | 22.5% [19.5, 25.5] |
+
+FaasCache's eviction rule (GDSF) is among the baselines. Details and caveats:
+[`docs/shared-pool.md`](docs/shared-pool.md).
+
 ## Why a learned window helps
 
 A fixed timeout is wrong in both directions at once. At AWS's provisioned
@@ -61,6 +76,9 @@ The same property means replaying a trace gives the exact outcome of any
 policy, with no off-policy estimation. Reinforcement learning, which this
 project set out to apply, turned out to be unnecessary; the reasons are in
 [`docs/learned-policy.md`](docs/learned-policy.md#it-is-not-reinforcement-learning).
+A shared memory limit makes decisions interact, but what is left to gain
+there is predicting next arrivals, which is still supervised learning
+([`docs/shared-pool.md`](docs/shared-pool.md#does-this-need-reinforcement-learning)).
 
 ## Quickstart
 
@@ -88,7 +106,8 @@ uv run prewarm ingest     # ~40 s, ~3 GB RAM
 | `prewarm cost PROFILE` | Price idle warmth against requests for a platform |
 | `prewarm simulate --keep-alive 10` | Replay one fixed timeout over the trace |
 | `prewarm compare` | Score every baseline on week 1, as the ATC 2020 paper does |
-| `prewarm evaluate` | Train on week 1, score the learned policy and baselines on week 2; the slowest, at several minutes |
+| `prewarm evaluate` | Train on week 1, score the learned policy and baselines on week 2; several minutes |
+| `prewarm pool 1500` | The same with every app sharing a 1,500 GiB pool; about 30 minutes per pool size |
 
 Prices come from TOML profiles in [`profiles/`](profiles/). Every price needs
 a source URL, and the profile does not load without one. Pass
@@ -113,6 +132,7 @@ a source URL, and the profile does not load without one. Pass
 | Document | Contents |
 |---|---|
 | [`docs/learned-policy.md`](docs/learned-policy.md) | Method, held-out results, ablations, caveats |
+| [`docs/shared-pool.md`](docs/shared-pool.md) | Shared memory limit: replay rules, results, the case against RL |
 | [`docs/hybrid-histogram.md`](docs/hybrid-histogram.md) | Baseline reproduction against the ATC 2020 paper |
 | [`docs/simulator.md`](docs/simulator.md) | Replay rules, validation, known limitations |
 | [`docs/research/`](docs/research/) | Datasets, prior work, sourced cost model |
@@ -125,6 +145,7 @@ src/prewarm/
   ingest.py     raw archive -> verified, sorted app-minute trace
   trace.py      the replayable trace; invariants checked on construction
   simulator.py  replay: cold starts and idle minutes per app
+  pool.py       replay with one shared memory pool and eviction
   policy.py     the Policy protocol and fixed timeouts
   hybrid.py     hybrid histogram baseline (ATC 2020)
   learned.py    learned policy and break-even baseline
@@ -147,7 +168,8 @@ tests/          tests, including exhaustive checks of the optimizer
   one image serves all of an app's concurrent requests, and every app shares
   one cold-start latency.
 - **Incomplete baselines.** The hybrid policy lacks its ARIMA component, and
-  FaasCache is not implemented.
+  FaasCache is implemented only as an eviction rule in a single shared pool,
+  not yet checked against its reference simulator.
 
 The full list is in [`docs/simulator.md`](docs/simulator.md#known-limitations).
 
@@ -158,10 +180,10 @@ The full list is in [`docs/simulator.md`](docs/simulator.md#known-limitations).
 - [x] Deterministic replay simulator
 - [x] Fixed and hybrid histogram baselines, checked against the paper
 - [x] Learned policy, evaluated on a held-out week
-- [ ] A shared memory limit, so one app's warmth can evict another's. Decisions
-      would then interact, which is where reinforcement learning would earn
-      its place.
-- [ ] FaasCache and full hybrid (ARIMA) baselines
+- [x] A shared memory limit, so one app's warmth can evict another's, with
+      FaasCache's eviction rule as a baseline
+- [ ] Eviction by predicted next arrival, revised while an app is idle
+- [ ] Cross-check FaasCache against `faascache-sim`; full hybrid (ARIMA) baseline
 - [ ] Measure minute-binning error with the 2021 trace's exact timestamps
 - [ ] Decision service with a non-learned safety fallback
 

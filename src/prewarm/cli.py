@@ -12,7 +12,7 @@ from rich.table import Table
 
 from prewarm import __version__
 from prewarm.cost import CostModel
-from prewarm.evaluate import compare_held_out
+from prewarm.evaluate import compare_held_out, compare_pool
 from prewarm.hybrid import HistogramConfig, HybridHistogram
 from prewarm.ingest import ChecksumMismatchError, ingest_azure2019
 from prewarm.policy import FixedKeepAlive, Policy
@@ -261,3 +261,55 @@ def evaluate(
                 f"{saving.estimate:.1f}% [{saving.low:.1f}, {saving.high:.1f}]",
             )
         console.print(table)
+
+
+@app.command()
+def pool(
+    capacity_gib: Annotated[
+        list[float],
+        typer.Argument(help="Pool sizes to score, GiB of memory shared by all apps."),
+    ],
+    trace_dir: Annotated[Path, typer.Option(help="Processed trace directory.")] = DEFAULT_TRACE,
+    train_days: Annotated[
+        int, typer.Option(min=1, help="Tune on the first N days, score on the rest.")
+    ] = 7,
+    days: Annotated[
+        int | None, typer.Option(min=2, help="Use only the first N days of the trace.")
+    ] = None,
+) -> None:
+    """Score policies on held-out days when every app shares one memory pool."""
+    trace = _load_trace(trace_dir, days)
+    split = train_days * MINUTES_PER_DAY
+    if split >= trace.horizon:
+        console.print(f"[red]no days left to score[/red] after {train_days} training days")
+        raise typer.Exit(code=1)
+    for capacity in capacity_gib:
+        comparison = compare_pool(trace, split, capacity)
+        table = Table(
+            title=(
+                f"{capacity:g} GiB pool; tuned on training days: shadow price "
+                f"{comparison.shadow_price:g} GiB-min, {comparison.eviction} eviction"
+            )
+        )
+        table.add_column("Policy")
+        for heading in (
+            "Cold starts",
+            "p75 app",
+            "Mean GiB",
+            "Overflow",
+            "Learned cuts (95% CI)",
+        ):
+            table.add_column(heading, justify="right")
+        for score in comparison.scores:
+            cut = score.learned_reduction_pct
+            table.add_row(
+                score.policy,
+                f"{score.cold_starts:,}",
+                f"{score.p75_cold_pct:.2f}%",
+                f"{score.mean_gib:,.0f}",
+                f"{score.overflow_gib_minutes / trace.horizon:,.1f}",
+                f"{cut.estimate:.1f}% [{cut.low:.1f}, {cut.high:.1f}]",
+            )
+        console.print(table)
+    console.print("[dim]overflow is GiB above capacity, averaged over minutes[/dim]")
+    console.print(f"[dim]trace  {trace.digest()}[/dim]")
