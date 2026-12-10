@@ -8,6 +8,7 @@ is which apps happened to be sampled. The interval is a paired bootstrap over
 apps. It says nothing about weeks unlike the test week.
 """
 
+import math
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Final
@@ -16,8 +17,9 @@ import numpy as np
 from numpy.typing import NDArray
 
 from prewarm.hybrid import HistogramConfig, HybridHistogram
-from prewarm.learned import BreakEven, GapPrior, LearnedWindows
-from prewarm.policy import FixedKeepAlive, Policy
+from prewarm.learned import BreakEven, GapPrior, LearnedWindows, ShadowPriced
+from prewarm.policy import FixedKeepAlive, Policy, Windows
+from prewarm.pool import FOREVER, Eviction, PoolResult, next_arrival, replay
 from prewarm.report import Pricing
 from prewarm.simulator import Scoring, SimulationResult, simulate
 from prewarm.trace import Trace
@@ -38,6 +40,11 @@ HYBRID_GRID: Final[dict[str, Policy]] = {
 }
 LATENCY_VALUATIONS: Final = (0.0001, 0.0003, 0.001, 0.003, 0.01, 0.03, 0.1)
 """Dollars per second of cold-start latency, spanning three decades."""
+
+SHADOW_PRICES: Final = (1.0, 3.0, 10.0, 30.0, 100.0, 300.0, 1000.0)
+"""GiB-minutes of residency one cold start may be worth, tuned per pool size."""
+LEARNED_EVICTIONS: Final = ("value", "GDSF", "LRU")
+"""Eviction rules tuned with the learned policy; "value" ranks by `keep_value`."""
 
 RESAMPLES: Final = 2000
 SEED: Final = 0
@@ -65,6 +72,31 @@ class Score:
 
 
 @dataclass(frozen=True, slots=True)
+class PoolScore:
+    """One policy's held-out outcome in a shared pool."""
+
+    policy: str
+    cold_starts: int
+    p75_cold_pct: float
+    mean_gib: float
+    overflow_gib_minutes: float
+    learned_reduction_pct: Interval
+    """How many fewer cold starts the learned policy has than this one."""
+
+
+@dataclass(frozen=True, slots=True)
+class PoolComparison:
+    """Every policy in one pool; the learned policy comes first, the bound last."""
+
+    capacity_gib: float
+    shadow_price: float
+    """The GiB-minutes per cold start chosen on the training days."""
+    eviction: str
+    """The eviction rule chosen with it, one of `LEARNED_EVICTIONS`."""
+    scores: tuple[PoolScore, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class Comparison:
     """Every policy at one latency valuation; the learned policy comes first."""
 
@@ -85,6 +117,13 @@ def cost_by_app(
     )
 
 
+def _saving(candidate: float, baseline: float) -> float:
+    """Return 1 - candidate / baseline; nothing saved on nothing, and -inf past it."""
+    if baseline == 0.0:
+        return 0.0 if candidate == 0.0 else -math.inf
+    return 1.0 - candidate / baseline
+
+
 def saving_pct(candidate: NDArray[np.float64], baseline: NDArray[np.float64]) -> Interval:
     """Return how much cheaper `candidate` is in total, resampling apps in pairs."""
     rng = np.random.default_rng(SEED)
@@ -92,15 +131,17 @@ def saving_pct(candidate: NDArray[np.float64], baseline: NDArray[np.float64]) ->
     savings = np.empty(RESAMPLES)
     for i in range(RESAMPLES):
         drawn = rng.integers(0, n, size=n)
-        savings[i] = 1.0 - float(np.sum(candidate[drawn])) / float(np.sum(baseline[drawn]))
+        savings[i] = _saving(float(np.sum(candidate[drawn])), float(np.sum(baseline[drawn])))
+    # Interpolating between infinite savings is undefined, so then take nearest ranks.
+    method = "linear" if np.all(np.isfinite(savings)) else "nearest"
     return Interval(
-        estimate=100.0 * (1.0 - float(np.sum(candidate)) / float(np.sum(baseline))),
-        low=100.0 * float(np.percentile(savings, 2.5)),
-        high=100.0 * float(np.percentile(savings, 97.5)),
+        estimate=100.0 * _saving(float(np.sum(candidate)), float(np.sum(baseline))),
+        low=100.0 * float(np.percentile(savings, 2.5, method=method)),
+        high=100.0 * float(np.percentile(savings, 97.5, method=method)),
     )
 
 
-def _p75_cold_pct(result: SimulationResult) -> float:
+def _p75_cold_pct(result: SimulationResult | PoolResult) -> float:
     """Return the cold-start % of the 75th-percentile app, among apps invoked at all."""
     invoked = result.invocations > 0
     return float(
@@ -174,3 +215,86 @@ def compare_held_out(trace: Trace, split: int, pricing: Pricing) -> Iterator[Com
                 for name, result in results.items()
             ),
         )
+
+
+def _learned_eviction(
+    rule: str, value: NDArray[np.float64]
+) -> tuple[Eviction, NDArray[np.float64] | None]:
+    """Return the replay arguments for one of `LEARNED_EVICTIONS`."""
+    return (Eviction.PRIORITY, value) if rule == "value" else (Eviction[rule], None)
+
+
+def compare_pool(trace: Trace, split: int, capacity_gib: float) -> PoolComparison:
+    """Tune before minute `split` in a pool of `capacity_gib`, then score after it.
+
+    With memory fixed, cold starts are the only cost, so every choice
+    minimizes them. The learned policy's shadow price and eviction rule, and
+    the fixed baseline's keep-alive, are picked by replaying the training days
+    in the same pool.
+    """
+    training = trace.first(split)
+    prior = GapPrior.fit(training)
+
+    def training_cold(
+        windows: Windows, eviction: Eviction, priority: NDArray[np.float64] | None = None
+    ) -> int:
+        result = replay(training, windows, capacity_gib, eviction, priority=priority)
+        return int(np.sum(result.cold_starts))
+
+    def fixed_cold(name: str) -> int:
+        return training_cold(FIXED_GRID[name].decide(training), Eviction.LRU)
+
+    tried: list[tuple[int, float, str]] = []
+    for shadow_price in SHADOW_PRICES:
+        windows, value = ShadowPriced(prior, shadow_price).decide_with_value(training)
+        tried.extend(
+            (training_cold(windows, *_learned_eviction(rule, value)), shadow_price, rule)
+            for rule in LEARNED_EVICTIONS
+        )
+    _, shadow_price, chosen = min(tried)
+    learned = ShadowPriced(prior, shadow_price)
+    fixed = min(FIXED_GRID, key=fixed_cold)
+    windows, value = learned.decide_with_value(trace)
+    forever = FixedKeepAlive(FOREVER).decide(trace)
+    # The chosen rule first; the others show what the choice was worth.
+    rules = (chosen, *(rule for rule in LEARNED_EVICTIONS if rule != chosen))
+    runs: dict[str, tuple[Windows, Eviction, NDArray[np.float64] | None]] = {
+        f"{learned.name} + {rule}": (windows, *_learned_eviction(rule, value)) for rule in rules
+    }
+    runs |= {
+        "keep forever + LRU": (forever, Eviction.LRU, None),
+        "FaasCache (keep forever + GDSF)": (forever, Eviction.GDSF, None),
+        "hybrid (paper) + LRU": (HybridHistogram().decide(trace), Eviction.LRU, None),
+        f"tuned {fixed} + LRU": (FIXED_GRID[fixed].decide(trace), Eviction.LRU, None),
+        f"{learned.name} + Belady (reads the future)": (
+            windows,
+            Eviction.PRIORITY,
+            next_arrival(trace),
+        ),
+    }
+    results = {
+        name: replay(trace, w, capacity_gib, eviction, priority=priority, scored_from=split)
+        for name, (w, eviction, priority) in runs.items()
+    }
+    # Apps silent since the split have no cold starts anywhere and are not sampled.
+    cold = {
+        name: result.cold_starts[result.invocations > 0].astype(np.float64)
+        for name, result in results.items()
+    }
+    reference = cold[f"{learned.name} + {chosen}"]
+    return PoolComparison(
+        capacity_gib=capacity_gib,
+        shadow_price=learned.gib_minutes,
+        eviction=chosen,
+        scores=tuple(
+            PoolScore(
+                policy=name,
+                cold_starts=int(np.sum(result.cold_starts)),
+                p75_cold_pct=_p75_cold_pct(result),
+                mean_gib=result.mean_gib,
+                overflow_gib_minutes=result.overflow_gib_minutes,
+                learned_reduction_pct=saving_pct(reference, cold[name]),
+            )
+            for name, result in results.items()
+        ),
+    )

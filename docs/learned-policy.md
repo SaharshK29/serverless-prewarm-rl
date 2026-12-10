@@ -45,8 +45,9 @@ own gap. There is no state to steer and no delayed reward: the problem has
 horizon one. For the same reason the trace reveals what *every* window would
 have cost, so exact replay replaces off-policy estimation. A doubly-robust
 estimator would approximate, with added variance, a number replay computes
-exactly. It would become useful if decisions affected each other (a shared
-memory limit, say) or if logs hid the arrivals.
+exactly. It would become useful only if logs hid the arrivals. A shared
+memory limit makes decisions affect each other but leaves replay exact; see
+[`shared-pool.md`](shared-pool.md#does-this-need-reinforcement-learning).
 
 ## How it works
 

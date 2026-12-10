@@ -1,10 +1,19 @@
 """Held-out evaluation: no leakage from the test period, and sane intervals."""
 
+import math
+
 import numpy as np
 import pytest
 
 from prewarm.cost import CostModel
-from prewarm.evaluate import LATENCY_VALUATIONS, compare_held_out, saving_pct
+from prewarm.evaluate import (
+    LATENCY_VALUATIONS,
+    LEARNED_EVICTIONS,
+    SHADOW_PRICES,
+    compare_held_out,
+    compare_pool,
+    saving_pct,
+)
 from prewarm.report import Pricing
 from prewarm.trace import Trace
 from prewarm.units import Seconds
@@ -65,3 +74,28 @@ def test_the_learned_policy_exploits_perfectly_regular_apps() -> None:
     assert learned.policy == "learned"
     assert learned.cold_starts == 0
     assert all(learned.usd < baseline.usd for baseline in baselines)
+
+
+def test_nothing_is_saved_on_nothing() -> None:
+    # Given a baseline with no cost at all
+    nothing = np.zeros(3)
+    # Then matching it saves 0%, and exceeding it is infinitely worse
+    assert saving_pct(nothing, nothing).estimate == 0.0
+    assert saving_pct(np.ones(3), nothing).estimate == -math.inf
+
+
+def test_in_a_tight_pool_the_learned_policy_prewarms_where_keeping_thrashes() -> None:
+    # Given four hourly apps of 0.25 GiB in a pool that holds three, day 2 held out
+    comparison = compare_pool(hourly(n_apps=4, hours=48), 24 * 60, capacity_gib=0.75)
+    scores = {score.policy: score for score in comparison.scores}
+    learned, *_, bound = comparison.scores
+    # Then the learned policy comes first, the future-reading bound last
+    assert learned.policy.endswith(f"+ {comparison.eviction}")
+    assert bound.policy.endswith("Belady (reads the future)")
+    assert comparison.shadow_price in SHADOW_PRICES
+    assert comparison.eviction in LEARNED_EVICTIONS
+    # And it never misses, while keeping every app forever evicts each one before its return
+    assert learned.cold_starts == 0
+    assert scores["keep forever + LRU"].cold_starts == 4 * 24
+    assert scores["keep forever + LRU"].learned_reduction_pct.estimate == 100.0
+    assert learned.learned_reduction_pct.estimate == 0.0
