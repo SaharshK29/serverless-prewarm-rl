@@ -2,6 +2,7 @@
 
 import time
 import tomllib
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Final
 
@@ -12,11 +13,13 @@ from rich.table import Table
 
 from prewarm import __version__
 from prewarm.cost import CostModel
-from prewarm.evaluate import compare_held_out, compare_pool
+from prewarm.evaluate import PoolComparison, compare_held_out, compare_pool, compare_rl
 from prewarm.hybrid import HistogramConfig, HybridHistogram
 from prewarm.ingest import ChecksumMismatchError, ingest_azure2019
 from prewarm.policy import FixedKeepAlive, Policy
+from prewarm.pool import FEATURES
 from prewarm.report import Pricing, Summary, summarize
+from prewarm.rl import DEFAULT_TRAINING
 from prewarm.simulator import simulate as replay
 from prewarm.trace import Trace, TraceInvariantError, load_trace
 from prewarm.units import MINUTES_PER_DAY, SECONDS_PER_HOUR, Mebibytes, Seconds, Usd
@@ -263,6 +266,41 @@ def evaluate(
         console.print(table)
 
 
+def _held_out_split(trace: Trace, train_days: int) -> int:
+    """Return the first scored minute, or exit if no day is left to score."""
+    split = train_days * MINUTES_PER_DAY
+    if split >= trace.horizon:
+        console.print(f"[red]no days left to score[/red] after {train_days} training days")
+        raise typer.Exit(code=1)
+    return split
+
+
+def _render_pool(comparison: PoolComparison, title: str, horizon: int) -> None:
+    """Print one pool's held-out scores, first policy as the reference for cuts."""
+    table = Table(title=title)
+    table.add_column("Policy")
+    reference = comparison.scores[0].policy.split(" + ")[-1]
+    for heading in (
+        "Cold starts",
+        "p75 app",
+        "Mean GiB",
+        "Overflow",
+        f"{reference} cuts (95% CI)",
+    ):
+        table.add_column(heading, justify="right")
+    for score in comparison.scores:
+        cut = score.learned_reduction_pct
+        table.add_row(
+            score.policy,
+            f"{score.cold_starts:,}",
+            f"{score.p75_cold_pct:.2f}%",
+            f"{score.mean_gib:,.0f}",
+            f"{score.overflow_gib_minutes / horizon:,.1f}",
+            f"{cut.estimate:.1f}% [{cut.low:.1f}, {cut.high:.1f}]",
+        )
+    console.print(table)
+
+
 @app.command()
 def pool(
     capacity_gib: Annotated[
@@ -279,37 +317,60 @@ def pool(
 ) -> None:
     """Score policies on held-out days when every app shares one memory pool."""
     trace = _load_trace(trace_dir, days)
-    split = train_days * MINUTES_PER_DAY
-    if split >= trace.horizon:
-        console.print(f"[red]no days left to score[/red] after {train_days} training days")
-        raise typer.Exit(code=1)
+    split = _held_out_split(trace, train_days)
     for capacity in capacity_gib:
         comparison = compare_pool(trace, split, capacity)
-        table = Table(
-            title=(
-                f"{capacity:g} GiB pool; tuned on training days: shadow price "
-                f"{comparison.shadow_price:g} GiB-min, {comparison.eviction} eviction"
-            )
+        title = (
+            f"{capacity:g} GiB pool; tuned on training days: shadow price "
+            f"{comparison.shadow_price:g} GiB-min, {comparison.eviction} eviction"
         )
-        table.add_column("Policy")
-        for heading in (
-            "Cold starts",
-            "p75 app",
-            "Mean GiB",
-            "Overflow",
-            "Learned cuts (95% CI)",
-        ):
-            table.add_column(heading, justify="right")
-        for score in comparison.scores:
-            cut = score.learned_reduction_pct
-            table.add_row(
-                score.policy,
-                f"{score.cold_starts:,}",
-                f"{score.p75_cold_pct:.2f}%",
-                f"{score.mean_gib:,.0f}",
-                f"{score.overflow_gib_minutes / trace.horizon:,.1f}",
-                f"{cut.estimate:.1f}% [{cut.low:.1f}, {cut.high:.1f}]",
-            )
-        console.print(table)
+        _render_pool(comparison, title, trace.horizon)
     console.print("[dim]overflow is GiB above capacity, averaged over minutes[/dim]")
+    console.print(f"[dim]trace  {trace.digest()}[/dim]")
+
+
+@app.command()
+def rl(  # noqa: PLR0913, PLR0917
+    capacity_gib: Annotated[float, typer.Argument(help="GiB of memory shared by all apps.")],
+    shadow_price: Annotated[
+        float,
+        typer.Option(
+            min=0.0,
+            help="GiB-minutes per cold start for the windows; `prewarm pool` tunes one.",
+        ),
+    ],
+    trace_dir: Annotated[Path, typer.Option(help="Processed trace directory.")] = DEFAULT_TRACE,
+    train_days: Annotated[
+        int, typer.Option(min=1, help="Train on the first N days, score on the rest.")
+    ] = 7,
+    days: Annotated[
+        int | None, typer.Option(min=2, help="Use only the first N days of the trace.")
+    ] = None,
+    iterations: Annotated[
+        int, typer.Option(min=1, help="Evolution-strategies iterations.")
+    ] = DEFAULT_TRAINING.iterations,
+) -> None:
+    """Train an eviction policy by reinforcement learning, then score it on held-out days."""
+    trace = _load_trace(trace_dir, days)
+    split = _held_out_split(trace, train_days)
+    config = replace(DEFAULT_TRAINING, iterations=iterations)
+    trained, comparison = compare_rl(trace, split, capacity_gib, shadow_price, config=config)
+
+    progress = Table(title="Training: cold starts on the sampled training apps")
+    for heading in ("Iteration", "Center", "Best so far"):
+        progress.add_column(heading, justify="right")
+    progress.add_row("start", f"{trained.start:,}", f"{trained.start:,}")
+    for step in trained.steps:
+        progress.add_row(str(step.iteration), f"{step.center:,}", f"{step.best:,}")
+    console.print(progress)
+
+    weights = Table(title="Learned weights (forecast eviction is -0.71 on rows 2 and 4)")
+    weights.add_column("Feature")
+    weights.add_column("Weight", justify="right")
+    for feature, weight in zip(FEATURES, trained.weights, strict=True):
+        weights.add_row(feature, f"{weight:+.3f}")
+    console.print(weights)
+
+    title = f"{capacity_gib:g} GiB pool; shadow price {shadow_price:g} GiB-min, held-out days"
+    _render_pool(comparison, title, trace.horizon)
     console.print(f"[dim]trace  {trace.digest()}[/dim]")

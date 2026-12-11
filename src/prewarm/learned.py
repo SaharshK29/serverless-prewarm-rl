@@ -174,7 +174,7 @@ def break_even_minutes(trace: Trace, pricing: Pricing) -> NDArray[np.float64]:
     return pricing.model.cold_start_cost(pricing.cold_start_latency) / usd_per_minute
 
 
-def _bin_of_gap(trace: Trace) -> NDArray[np.int64]:
+def bin_of_gap(trace: Trace) -> NDArray[np.int64]:
     """Return a lookup from a gap in minutes to its bin."""
     return np.searchsorted(BIN_EDGES, np.arange(trace.horizon)).astype(np.int64)
 
@@ -189,7 +189,7 @@ class GapPrior:
     def fit(cls, trace: Trace) -> "GapPrior":
         """Learn the prior from every app in `trace`."""
         probability = np.zeros(NEVER + 1)
-        _fit(trace.starts(), trace.minute, _bin_of_gap(trace), probability)
+        _fit(trace.starts(), trace.minute, bin_of_gap(trace), probability)
         return cls(probability=probability / trace.n_apps)
 
 
@@ -198,7 +198,7 @@ def _learned(
 ) -> Windows:
     """Return learned windows at per-app break-even times, filling `value` if not empty."""
     pre_warm, keep_alive = _decide(
-        trace.starts(), trace.minute, _bin_of_gap(trace), prior.probability, break_even, value
+        trace.starts(), trace.minute, bin_of_gap(trace), prior.probability, break_even, value
     )
     return Windows(pre_warm=pre_warm, keep_alive=keep_alive)
 

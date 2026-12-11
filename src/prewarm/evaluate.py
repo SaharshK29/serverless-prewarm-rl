@@ -10,8 +10,9 @@ apps. It says nothing about weeks unlike the test week.
 
 import math
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, NamedTuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -19,8 +20,9 @@ from numpy.typing import NDArray
 from prewarm.hybrid import HistogramConfig, HybridHistogram
 from prewarm.learned import BreakEven, GapPrior, LearnedWindows, ShadowPriced
 from prewarm.policy import FixedKeepAlive, Policy, Windows
-from prewarm.pool import FOREVER, Eviction, PoolResult, next_arrival, replay
+from prewarm.pool import FOREVER, Eviction, Forecast, PoolResult, replay
 from prewarm.report import Pricing
+from prewarm.rl import DEFAULT_TRAINING, TrainedPolicy, TrainingConfig, train_eviction
 from prewarm.simulator import Scoring, SimulationResult, simulate
 from prewarm.trace import Trace
 from prewarm.units import MEBIBYTES_PER_GIBIBYTE, SECONDS_PER_MINUTE, Usd
@@ -43,8 +45,11 @@ LATENCY_VALUATIONS: Final = (0.0001, 0.0003, 0.001, 0.003, 0.01, 0.03, 0.1)
 
 SHADOW_PRICES: Final = (1.0, 3.0, 10.0, 30.0, 100.0, 300.0, 1000.0)
 """GiB-minutes of residency one cold start may be worth, tuned per pool size."""
-LEARNED_EVICTIONS: Final = ("value", "GDSF", "LRU")
-"""Eviction rules tuned with the learned policy; "value" ranks by `keep_value`."""
+LEARNED_EVICTIONS: Final = ("forecast", "value", "GDSF", "LRU")
+"""Eviction rules tuned with the learned policy: "forecast" is `Eviction.FORECAST`
+and "value" ranks by `keep_value`."""
+POOL_WORKERS: Final = 4
+"""Replays run at once; each holds the trace's per-app state in memory."""
 
 RESAMPLES: Final = 2000
 SEED: Final = 0
@@ -217,11 +222,44 @@ def compare_held_out(trace: Trace, split: int, pricing: Pricing) -> Iterator[Com
         )
 
 
-def _learned_eviction(
-    rule: str, value: NDArray[np.float64]
-) -> tuple[Eviction, NDArray[np.float64] | None]:
-    """Return the replay arguments for one of `LEARNED_EVICTIONS`."""
-    return (Eviction.PRIORITY, value) if rule == "value" else (Eviction[rule], None)
+class _Run(NamedTuple):
+    """One shared-pool replay to perform."""
+
+    windows: Windows
+    eviction: Eviction
+    priority: NDArray[np.float64] | None = None
+    forecast: Forecast | None = None
+
+
+def _learned_run(
+    rule: str, windows: Windows, value: NDArray[np.float64], prior: GapPrior
+) -> _Run:
+    """Return the replay of learned windows under one of `LEARNED_EVICTIONS`."""
+    if rule == "value":
+        return _Run(windows, Eviction.PRIORITY, priority=value)
+    if rule == "forecast":
+        return _Run(windows, Eviction.FORECAST, forecast=Forecast(prior))
+    return _Run(windows, Eviction[rule])
+
+
+def _replay_all(
+    trace: Trace, runs: dict[str, _Run], capacity_gib: float, scored_from: int = 0
+) -> dict[str, PoolResult]:
+    """Replay every run on threads; replay releases the GIL."""
+
+    def one(run: _Run) -> PoolResult:
+        return replay(
+            trace,
+            run.windows,
+            capacity_gib,
+            run.eviction,
+            priority=run.priority,
+            forecast=run.forecast,
+            scored_from=scored_from,
+        )
+
+    with ThreadPoolExecutor(max_workers=POOL_WORKERS) as executor:
+        return dict(zip(runs, executor.map(one, runs.values()), strict=True))
 
 
 def compare_pool(trace: Trace, split: int, capacity_gib: float) -> PoolComparison:
@@ -235,66 +273,103 @@ def compare_pool(trace: Trace, split: int, capacity_gib: float) -> PoolCompariso
     training = trace.first(split)
     prior = GapPrior.fit(training)
 
-    def training_cold(
-        windows: Windows, eviction: Eviction, priority: NDArray[np.float64] | None = None
-    ) -> int:
-        result = replay(training, windows, capacity_gib, eviction, priority=priority)
+    def cold_starts(result: PoolResult) -> int:
         return int(np.sum(result.cold_starts))
-
-    def fixed_cold(name: str) -> int:
-        return training_cold(FIXED_GRID[name].decide(training), Eviction.LRU)
 
     tried: list[tuple[int, float, str]] = []
     for shadow_price in SHADOW_PRICES:
         windows, value = ShadowPriced(prior, shadow_price).decide_with_value(training)
-        tried.extend(
-            (training_cold(windows, *_learned_eviction(rule, value)), shadow_price, rule)
-            for rule in LEARNED_EVICTIONS
-        )
+        candidates = {
+            rule: _learned_run(rule, windows, value, prior) for rule in LEARNED_EVICTIONS
+        }
+        results = _replay_all(training, candidates, capacity_gib)
+        tried.extend((cold_starts(results[rule]), shadow_price, rule) for rule in results)
     _, shadow_price, chosen = min(tried)
+    fixed_results = _replay_all(
+        training,
+        {
+            name: _Run(policy.decide(training), Eviction.LRU)
+            for name, policy in FIXED_GRID.items()
+        },
+        capacity_gib,
+    )
+    fixed = min(FIXED_GRID, key=lambda name: cold_starts(fixed_results[name]))
+
     learned = ShadowPriced(prior, shadow_price)
-    fixed = min(FIXED_GRID, key=fixed_cold)
     windows, value = learned.decide_with_value(trace)
     forever = FixedKeepAlive(FOREVER).decide(trace)
     # The chosen rule first; the others show what the choice was worth.
     rules = (chosen, *(rule for rule in LEARNED_EVICTIONS if rule != chosen))
-    runs: dict[str, tuple[Windows, Eviction, NDArray[np.float64] | None]] = {
-        f"{learned.name} + {rule}": (windows, *_learned_eviction(rule, value)) for rule in rules
+    runs = {
+        f"{learned.name} + {rule}": _learned_run(rule, windows, value, prior) for rule in rules
     }
     runs |= {
-        "keep forever + LRU": (forever, Eviction.LRU, None),
-        "FaasCache (keep forever + GDSF)": (forever, Eviction.GDSF, None),
-        "hybrid (paper) + LRU": (HybridHistogram().decide(trace), Eviction.LRU, None),
-        f"tuned {fixed} + LRU": (FIXED_GRID[fixed].decide(trace), Eviction.LRU, None),
-        f"{learned.name} + Belady (reads the future)": (
-            windows,
-            Eviction.PRIORITY,
-            next_arrival(trace),
-        ),
+        "keep forever + LRU": _Run(forever, Eviction.LRU),
+        "FaasCache (keep forever + GDSF)": _Run(forever, Eviction.GDSF),
+        "hybrid (paper) + LRU": _Run(HybridHistogram().decide(trace), Eviction.LRU),
+        f"tuned {fixed} + LRU": _Run(FIXED_GRID[fixed].decide(trace), Eviction.LRU),
+        f"{learned.name} + hindsight (reads the future)": _Run(windows, Eviction.HINDSIGHT),
     }
-    results = {
-        name: replay(trace, w, capacity_gib, eviction, priority=priority, scored_from=split)
-        for name, (w, eviction, priority) in runs.items()
-    }
+    results = _replay_all(trace, runs, capacity_gib, scored_from=split)
+    return PoolComparison(
+        capacity_gib=capacity_gib,
+        shadow_price=learned.gib_minutes,
+        eviction=chosen,
+        scores=_pool_scores(results, f"{learned.name} + {chosen}"),
+    )
+
+
+def _pool_scores(results: dict[str, PoolResult], reference: str) -> tuple[PoolScore, ...]:
+    """Score every result, with cuts measured for the `reference` policy."""
     # Apps silent since the split have no cold starts anywhere and are not sampled.
     cold = {
         name: result.cold_starts[result.invocations > 0].astype(np.float64)
         for name, result in results.items()
     }
-    reference = cold[f"{learned.name} + {chosen}"]
-    return PoolComparison(
-        capacity_gib=capacity_gib,
-        shadow_price=learned.gib_minutes,
-        eviction=chosen,
-        scores=tuple(
-            PoolScore(
-                policy=name,
-                cold_starts=int(np.sum(result.cold_starts)),
-                p75_cold_pct=_p75_cold_pct(result),
-                mean_gib=result.mean_gib,
-                overflow_gib_minutes=result.overflow_gib_minutes,
-                learned_reduction_pct=saving_pct(reference, cold[name]),
-            )
-            for name, result in results.items()
+    return tuple(
+        PoolScore(
+            policy=name,
+            cold_starts=int(np.sum(result.cold_starts)),
+            p75_cold_pct=_p75_cold_pct(result),
+            mean_gib=result.mean_gib,
+            overflow_gib_minutes=result.overflow_gib_minutes,
+            learned_reduction_pct=saving_pct(cold[reference], cold[name]),
+        )
+        for name, result in results.items()
+    )
+
+
+def compare_rl(
+    trace: Trace,
+    split: int,
+    capacity_gib: float,
+    shadow_price: float,
+    *,
+    config: TrainingConfig = DEFAULT_TRAINING,
+) -> tuple[TrainedPolicy, PoolComparison]:
+    """Train an eviction policy before minute `split`, then score it after.
+
+    Windows are the learned policy's at `shadow_price`; only eviction differs.
+    The trained policy is compared with forecast eviction, which it starts
+    from, and with the reference that reads the future.
+    """
+    training = trace.first(split)
+    prior = GapPrior.fit(training)
+    learned = ShadowPriced(prior, shadow_price)
+    trained = train_eviction(training, learned, capacity_gib, prior, config)
+    windows = learned.decide(trace)
+    name = f"{learned.name} + RL policy"
+    runs = {
+        name: _Run(windows, Eviction.POLICY, forecast=Forecast(prior, weights=trained.weights)),
+        f"{learned.name} + forecast": _Run(
+            windows, Eviction.FORECAST, forecast=Forecast(prior)
         ),
+        f"{learned.name} + hindsight (reads the future)": _Run(windows, Eviction.HINDSIGHT),
+    }
+    results = _replay_all(trace, runs, capacity_gib, scored_from=split)
+    return trained, PoolComparison(
+        capacity_gib=capacity_gib,
+        shadow_price=shadow_price,
+        eviction="RL policy",
+        scores=_pool_scores(results, name),
     )

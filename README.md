@@ -42,18 +42,36 @@ policy.
 
 ### With a shared memory limit
 
-When all apps share one memory pool, keeping one warm can evict another.
-Pricing memory by how scarce it is, with the price and eviction rule tuned on
-week 1, cuts week-2 cold starts against the best baseline at every pool size:
+When all apps share one memory pool, keeping one warm can evict another. The
+learned policy prices memory by how scarce it is and, when the pool is full,
+evicts the app predicted to leave its memory unused longest. Tuned on week 1,
+it halves week-2 cold starts against the best baseline at every pool size:
 
 | Pool | Learned | Best baseline | Cut (95% CI) |
 |---|---|---|---|
-| 1,000 GiB | 4,588,359 | 7,373,601, hybrid + LRU | 37.8% [36.5, 39.1] |
-| 1,500 GiB | 341,033 | 840,002, hybrid + LRU | 59.4% [57.5, 61.3] |
-| 2,200 GiB | 39,243 | 50,642, keep forever + LRU | 22.5% [19.5, 25.5] |
+| 1,000 GiB | 3,578,654 | 7,373,601, hybrid + LRU | 51.5% [50.4, 52.6] |
+| 1,500 GiB | 300,111 | 840,002, hybrid + LRU | 64.3% [62.7, 65.8] |
+| 2,200 GiB | 24,703 | 50,642, keep forever + LRU | 51.2% [50.1, 52.3] |
 
-FaasCache's eviction rule (GDSF) is among the baselines. Details and caveats:
+Against FaasCache, which keeps every app until it is evicted by
+Greedy-Dual-Size-Frequency, the cut is 59-85%. Details and caveats:
 [`docs/shared-pool.md`](docs/shared-pool.md).
+
+### Eviction learned by reinforcement learning
+
+Which app to evict is a sequential decision: its cost arrives only when the
+evicted app is called again. An eviction policy trained by evolution
+strategies on week 1, learning only from cold starts, beats the hand-built
+rule above on week 2 in every pool:
+
+| Pool | RL policy | Hand-built rule | Cut (95% CI) |
+|---|---|---|---|
+| 1,000 GiB | 3,410,028 | 3,578,654 | 4.7% [3.5, 5.9] |
+| 1,500 GiB | 282,564 | 300,111 | 5.8% [4.8, 6.8] |
+| 2,200 GiB | 24,023 | 24,703 | 2.8% [1.8, 3.7] |
+
+It learned to weigh an app's size more heavily than its predicted time to
+the next call. Details: [`docs/rl-eviction.md`](docs/rl-eviction.md).
 
 ## Why a learned window helps
 
@@ -73,12 +91,52 @@ affects only its own gap. That makes the problem simpler than it looks:
    retraining.
 
 The same property means replaying a trace gives the exact outcome of any
-policy, with no off-policy estimation. Reinforcement learning, which this
-project set out to apply, turned out to be unnecessary; the reasons are in
+policy, with no off-policy estimation. Reinforcement learning is unnecessary
+for the windows; the reasons are in
 [`docs/learned-policy.md`](docs/learned-policy.md#it-is-not-reinforcement-learning).
-A shared memory limit makes decisions interact, but what is left to gain
-there is predicting next arrivals, which is still supervised learning
-([`docs/shared-pool.md`](docs/shared-pool.md#does-this-need-reinforcement-learning)).
+
+It does pay off where decisions interact, as the next section explains.
+
+## Where reinforcement learning is used
+
+The project makes two kinds of decision, and only one of them uses RL:
+
+| Decision | Made by | Uses RL? |
+|---|---|---|
+| How long to keep an idle app loaded, and when to reload it | [`learned.py`](src/prewarm/learned.py): predict the next gap, then pick the cheapest window exactly | No. Each window affects only its own gap, so it can be priced exactly without trial and error |
+| Which app to evict when the shared pool is full | [`rl.py`](src/prewarm/rl.py): a policy trained by evolution strategies | Yes |
+
+Eviction needs RL because one choice changes what happens later. Evicting an
+app frees room for others, but it costs a cold start only when that app is
+called again, which may be minutes or days afterwards. In RL terms:
+
+- **Environment.** The shared-pool simulator in
+  [`pool.py`](src/prewarm/pool.py) replays week 1 of the trace minute by
+  minute. Whenever the loaded apps exceed the pool at the end of a minute, it
+  asks the policy what to evict.
+- **State.** For each loaded app there are eight features, all computed from
+  its past only. They include its predicted minutes to its next call (median,
+  75th and 90th percentile), its size in GiB, how long it has been idle, its
+  chance of a call within 10 minutes, how much history it has, and how long
+  its keep-warm window has left.
+- **Action.** The policy gives each loaded app a score, a weighted sum of its
+  features. It evicts the lowest-scoring app and repeats until the rest fit.
+- **Reward.** Minus the total number of cold starts over the replay. A bad
+  eviction is charged whenever its cost arrives, without anything reading the
+  future.
+- **Learning.** Evolution strategies start from the weights of the hand-built
+  forecast rule. Each round tries 12 nearby weight vectors (6 random changes
+  and their mirror images), replays training with each one, and moves toward
+  those with fewer cold starts. This runs for 20 rounds. The policy has only
+  eight weights and the reward is one number per replay, so this black-box
+  search is simpler than value-based RL and runs replays in parallel.
+- **Testing.** The learned weights are frozen, and week 2 is replayed once
+  with them. No learning happens on the test week.
+
+The result is eight numbers. In every pool, the largest weight is on app
+size, so the policy evicts big apps sooner than the hand-built rule would.
+Run it with `prewarm rl` (see [Usage](#usage)). The
+method and caveats are in [`docs/rl-eviction.md`](docs/rl-eviction.md).
 
 ## Quickstart
 
@@ -107,7 +165,8 @@ uv run prewarm ingest     # ~40 s, ~3 GB RAM
 | `prewarm simulate --keep-alive 10` | Replay one fixed timeout over the trace |
 | `prewarm compare` | Score every baseline on week 1, as the ATC 2020 paper does |
 | `prewarm evaluate` | Train on week 1, score the learned policy and baselines on week 2; several minutes |
-| `prewarm pool 1500` | The same with every app sharing a 1,500 GiB pool; about 30 minutes per pool size |
+| `prewarm pool 1500` | The same with every app sharing a 1,500 GiB pool; about 15 minutes per pool size on 10 cores |
+| `prewarm rl 1500 --shadow-price 30` | Train an eviction policy by RL on week 1, score it on week 2; up to 2.5 hours |
 
 Prices come from TOML profiles in [`profiles/`](profiles/). Every price needs
 a source URL, and the profile does not load without one. Pass
@@ -132,7 +191,8 @@ a source URL, and the profile does not load without one. Pass
 | Document | Contents |
 |---|---|
 | [`docs/learned-policy.md`](docs/learned-policy.md) | Method, held-out results, ablations, caveats |
-| [`docs/shared-pool.md`](docs/shared-pool.md) | Shared memory limit: replay rules, results, the case against RL |
+| [`docs/shared-pool.md`](docs/shared-pool.md) | Shared memory limit: replay rules, eviction rules, results |
+| [`docs/rl-eviction.md`](docs/rl-eviction.md) | Eviction learned by reinforcement learning: method, result, what it learned |
 | [`docs/hybrid-histogram.md`](docs/hybrid-histogram.md) | Baseline reproduction against the ATC 2020 paper |
 | [`docs/simulator.md`](docs/simulator.md) | Replay rules, validation, known limitations |
 | [`docs/research/`](docs/research/) | Datasets, prior work, sourced cost model |
@@ -146,6 +206,7 @@ src/prewarm/
   trace.py      the replayable trace; invariants checked on construction
   simulator.py  replay: cold starts and idle minutes per app
   pool.py       replay with one shared memory pool and eviction
+  rl.py         eviction policy trained by evolution strategies
   policy.py     the Policy protocol and fixed timeouts
   hybrid.py     hybrid histogram baseline (ATC 2020)
   learned.py    learned policy and break-even baseline
@@ -154,6 +215,7 @@ src/prewarm/
   report.py     per-app results -> percentiles and dollars
   cli.py        command-line interface
 profiles/       platform price profiles (TOML)
+scripts/        cross-check against the FaasCache authors' simulator
 tests/          tests, including exhaustive checks of the optimizer
 ```
 
@@ -168,8 +230,9 @@ tests/          tests, including exhaustive checks of the optimizer
   one image serves all of an app's concurrent requests, and every app shares
   one cold-start latency.
 - **Incomplete baselines.** The hybrid policy lacks its ARIMA component, and
-  FaasCache is implemented only as an eviction rule in a single shared pool,
-  not yet checked against its reference simulator.
+  FaasCache is implemented only as an eviction rule in a single shared pool.
+  That rule matches the authors' simulator within 0.25% once two documented
+  differences are removed.
 
 The full list is in [`docs/simulator.md`](docs/simulator.md#known-limitations).
 
@@ -182,8 +245,10 @@ The full list is in [`docs/simulator.md`](docs/simulator.md#known-limitations).
 - [x] Learned policy, evaluated on a held-out week
 - [x] A shared memory limit, so one app's warmth can evict another's, with
       FaasCache's eviction rule as a baseline
-- [ ] Eviction by predicted next arrival, revised while an app is idle
-- [ ] Cross-check FaasCache against `faascache-sim`; full hybrid (ARIMA) baseline
+- [x] Eviction by predicted next arrival, revised while an app is idle
+- [x] Cross-check FaasCache against `faascache-sim`
+- [x] Eviction policy trained by reinforcement learning, scored on a held-out week
+- [ ] Full hybrid (ARIMA) baseline
 - [ ] Measure minute-binning error with the 2021 trace's exact timestamps
 - [ ] Decision service with a non-learned safety fallback
 

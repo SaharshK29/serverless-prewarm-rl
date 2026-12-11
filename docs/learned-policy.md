@@ -48,6 +48,8 @@ estimator would approximate, with added variance, a number replay computes
 exactly. It would become useful only if logs hid the arrivals. A shared
 memory limit makes decisions affect each other but leaves replay exact; see
 [`shared-pool.md`](shared-pool.md#does-this-need-reinforcement-learning).
+There, choosing which app to evict is a sequential decision, and
+reinforcement learning does help: [`rl-eviction.md`](rl-eviction.md).
 
 ## How it works
 
