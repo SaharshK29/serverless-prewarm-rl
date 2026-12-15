@@ -166,4 +166,28 @@ def test_pool_scores_every_policy_for_each_pool_size(processed: Path) -> None:
     assert "0.1 GiB pool" in result.output
     assert "10 GiB pool" in result.output
     assert "FaasCache" in result.output
-    assert "Belady" in result.output
+    assert "hindsight" in result.output
+
+
+def test_rl_trains_a_policy_and_scores_it_on_the_held_out_day(processed: Path) -> None:
+    # Given the two-day synthetic trace, one day to train and one to score
+    result = runner.invoke(
+        app,
+        [
+            "rl",
+            "0.1",
+            "--shadow-price",
+            "3",
+            "--trace-dir",
+            str(processed),
+            "--train-days",
+            "1",
+            "--iterations",
+            "1",
+        ],
+    )
+    # Then training, the learned weights and the held-out comparison are reported
+    assert result.exit_code == 0, result.output
+    assert "Learned weights" in result.output
+    assert "RL policy" in result.output
+    assert "forecast" in result.output

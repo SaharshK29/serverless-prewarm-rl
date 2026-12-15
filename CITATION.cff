@@ -12,6 +12,8 @@ keywords:
   - serverless
   - cold start
   - keep-alive
+  - reinforcement learning
+  - cache eviction
 references:
   - type: conference-paper
     title: "Serverless in the Wild: Characterizing and Optimizing the Serverless Workload at a Large Cloud Provider"

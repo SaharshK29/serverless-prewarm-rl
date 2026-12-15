@@ -91,7 +91,7 @@ def test_in_a_tight_pool_the_learned_policy_prewarms_where_keeping_thrashes() ->
     learned, *_, bound = comparison.scores
     # Then the learned policy comes first, the future-reading bound last
     assert learned.policy.endswith(f"+ {comparison.eviction}")
-    assert bound.policy.endswith("Belady (reads the future)")
+    assert bound.policy.endswith("hindsight (reads the future)")
     assert comparison.shadow_price in SHADOW_PRICES
     assert comparison.eviction in LEARNED_EVICTIONS
     # And it never misses, while keeping every app forever evicts each one before its return

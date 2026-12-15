@@ -29,3 +29,18 @@ class Vector[T](Protocol):
 
 type IntVector = Vector[int]
 type FloatVector = Vector[float]
+
+
+class Matrix[T](Protocol):
+    """A two-dimensional array with elements of type T."""
+
+    def __getitem__(self, index: tuple[int, int], /) -> T:
+        """Read one element."""
+        ...
+
+    def __setitem__(self, index: tuple[int, int], value: T, /) -> None:
+        """Write one element."""
+        ...
+
+
+type FloatMatrix = Matrix[float]
