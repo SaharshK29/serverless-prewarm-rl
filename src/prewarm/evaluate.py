@@ -22,7 +22,14 @@ from prewarm.learned import BreakEven, GapPrior, LearnedWindows, ShadowPriced
 from prewarm.policy import FixedKeepAlive, Policy, Windows
 from prewarm.pool import FOREVER, Eviction, Forecast, PoolResult, replay
 from prewarm.report import Pricing
-from prewarm.rl import DEFAULT_TRAINING, TrainedPolicy, TrainingConfig, train_eviction
+from prewarm.rl import (
+    DEFAULT_TRAINING,
+    TrainedPolicy,
+    TrainingConfig,
+    TunedExponent,
+    train_eviction,
+    tune_exponent,
+)
 from prewarm.simulator import Scoring, SimulationResult, simulate
 from prewarm.trace import Trace
 from prewarm.units import MEBIBYTES_PER_GIBIBYTE, SECONDS_PER_MINUTE, Usd
@@ -346,30 +353,39 @@ def compare_rl(
     shadow_price: float,
     *,
     config: TrainingConfig = DEFAULT_TRAINING,
-) -> tuple[TrainedPolicy, PoolComparison]:
+) -> tuple[TrainedPolicy, TunedExponent, PoolComparison]:
     """Train an eviction policy before minute `split`, then score it after.
 
     Windows are the learned policy's at `shadow_price`; only eviction differs.
-    The trained policy is compared with forecast eviction, which it starts
-    from, and with the reference that reads the future.
+    The trained policy is compared with one exponent tuned on the same
+    replays, with forecast eviction, which both start from, and with the
+    reference that reads the future.
     """
     training = trace.first(split)
     prior = GapPrior.fit(training)
     learned = ShadowPriced(prior, shadow_price)
+    tuned = tune_exponent(training, learned, capacity_gib, prior, config)
     trained = train_eviction(training, learned, capacity_gib, prior, config)
     windows = learned.decide(trace)
     name = f"{learned.name} + RL policy"
     runs = {
         name: _Run(windows, Eviction.POLICY, forecast=Forecast(prior, weights=trained.weights)),
+        f"{learned.name} + exponent {tuned.exponent:g}": _Run(
+            windows, Eviction.POLICY, forecast=Forecast(prior, weights=tuned.weights)
+        ),
         f"{learned.name} + forecast": _Run(
             windows, Eviction.FORECAST, forecast=Forecast(prior)
         ),
         f"{learned.name} + hindsight (reads the future)": _Run(windows, Eviction.HINDSIGHT),
     }
     results = _replay_all(trace, runs, capacity_gib, scored_from=split)
-    return trained, PoolComparison(
-        capacity_gib=capacity_gib,
-        shadow_price=shadow_price,
-        eviction="RL policy",
-        scores=_pool_scores(results, name),
+    return (
+        trained,
+        tuned,
+        PoolComparison(
+            capacity_gib=capacity_gib,
+            shadow_price=shadow_price,
+            eviction="RL policy",
+            scores=_pool_scores(results, name),
+        ),
     )

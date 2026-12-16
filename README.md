@@ -64,14 +64,18 @@ evicted app is called again. An eviction policy trained by evolution
 strategies on week 1, learning only from cold starts, beats the hand-built
 rule above on week 2 in every pool:
 
-| Pool | RL policy | Hand-built rule | Cut (95% CI) |
+| Pool | RL policy | Cut vs hand-built rule (95% CI) | Cut vs one tuned exponent (95% CI) |
 |---|---|---|---|
-| 1,000 GiB | 3,410,028 | 3,578,654 | 4.7% [3.5, 5.9] |
-| 1,500 GiB | 282,564 | 300,111 | 5.8% [4.8, 6.8] |
-| 2,200 GiB | 24,023 | 24,703 | 2.8% [1.8, 3.7] |
+| 1,000 GiB | 3,410,028 | 4.7% [3.5, 5.9] | 0.7% [0.2, 1.3] |
+| 1,500 GiB | 282,564 | 5.8% [4.8, 6.8] | 0.5% [-0.8, 1.9] |
+| 2,200 GiB | 24,023 | 2.8% [1.8, 3.7] | 2.4% [1.5, 3.4] |
 
-It learned to weigh an app's size more heavily than its predicted time to
-the next call. Details: [`docs/rl-eviction.md`](docs/rl-eviction.md).
+The last column is a control. The trained policy weighs an app's size more
+heavily than its predicted time to the next call, so we also tuned a rule
+that does only that: evict the largest minutes^a x GiB. At 1,000 and
+1,500 GiB that one number gets 85-91% of RL's gain and is the better choice.
+At 2,200 GiB it gets 11%, and RL's other features are what help. Details:
+[`docs/rl-eviction.md`](docs/rl-eviction.md).
 
 ## Why a learned window helps
 
@@ -95,7 +99,7 @@ policy, with no off-policy estimation. Reinforcement learning is unnecessary
 for the windows; the reasons are in
 [`docs/learned-policy.md`](docs/learned-policy.md#it-is-not-reinforcement-learning).
 
-It does pay off where decisions interact, as the next section explains.
+It can pay off where decisions interact, as the next section explains.
 
 ## Where reinforcement learning is used
 
@@ -106,7 +110,7 @@ The project makes two kinds of decision, and only one of them uses RL:
 | How long to keep an idle app loaded, and when to reload it | [`learned.py`](src/prewarm/learned.py): predict the next gap, then pick the cheapest window exactly | No. Each window affects only its own gap, so it can be priced exactly without trial and error |
 | Which app to evict when the shared pool is full | [`rl.py`](src/prewarm/rl.py): a policy trained by evolution strategies | Yes |
 
-Eviction needs RL because one choice changes what happens later. Evicting an
+Eviction suits RL because one choice changes what happens later. Evicting an
 app frees room for others, but it costs a cold start only when that app is
 called again, which may be minutes or days afterwards. In RL terms:
 
@@ -135,8 +139,11 @@ called again, which may be minutes or days afterwards. In RL terms:
 
 The result is eight numbers. In every pool, the largest weight is on app
 size, so the policy evicts big apps sooner than the hand-built rule would.
-Run it with `prewarm rl` (see [Usage](#usage)). The
-method and caveats are in [`docs/rl-eviction.md`](docs/rl-eviction.md).
+RL is not the only way to get there: in the two smaller pools, a rule with
+one tuned number does nearly as well
+([results](#eviction-learned-by-reinforcement-learning)). Run both with
+`prewarm rl` (see [Usage](#usage)). The method and caveats are in
+[`docs/rl-eviction.md`](docs/rl-eviction.md).
 
 ## Quickstart
 
@@ -166,7 +173,7 @@ uv run prewarm ingest     # ~40 s, ~3 GB RAM
 | `prewarm compare` | Score every baseline on week 1, as the ATC 2020 paper does |
 | `prewarm evaluate` | Train on week 1, score the learned policy and baselines on week 2; several minutes |
 | `prewarm pool 1500` | The same with every app sharing a 1,500 GiB pool; about 15 minutes per pool size on 10 cores |
-| `prewarm rl 1500 --shadow-price 30` | Train an eviction policy by RL on week 1, score it on week 2; up to 2.5 hours |
+| `prewarm rl 1500 --shadow-price 30` | Train an eviction policy by RL and tune the one-exponent control on week 1, score both on week 2; up to 2.5 hours |
 
 Prices come from TOML profiles in [`profiles/`](profiles/). Every price needs
 a source URL, and the profile does not load without one. Pass
@@ -248,6 +255,7 @@ The full list is in [`docs/simulator.md`](docs/simulator.md#known-limitations).
 - [x] Eviction by predicted next arrival, revised while an app is idle
 - [x] Cross-check FaasCache against `faascache-sim`
 - [x] Eviction policy trained by reinforcement learning, scored on a held-out week
+- [x] Control for the RL policy: one tuned exponent, scored on the same week
 - [ ] Full hybrid (ARIMA) baseline
 - [ ] Measure minute-binning error with the 2021 trace's exact timestamps
 - [ ] Decision service with a non-learned safety fallback

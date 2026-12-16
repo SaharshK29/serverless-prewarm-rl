@@ -188,6 +188,7 @@ def test_rl_trains_a_policy_and_scores_it_on_the_held_out_day(processed: Path) -
     )
     # Then training, the learned weights and the held-out comparison are reported
     assert result.exit_code == 0, result.output
+    assert "Control" in result.output
     assert "Learned weights" in result.output
     assert "RL policy" in result.output
     assert "forecast" in result.output

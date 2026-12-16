@@ -7,8 +7,16 @@ import pytest
 
 from prewarm.evaluate import compare_rl
 from prewarm.learned import GapPrior, ShadowPriced
-from prewarm.pool import FEATURES
-from prewarm.rl import TrainedPolicy, TrainingConfig, sample_apps, train_eviction
+from prewarm.pool import FEATURES, FORECAST_WEIGHTS
+from prewarm.rl import (
+    EXPONENTS,
+    TrainedPolicy,
+    TrainingConfig,
+    exponent_weights,
+    sample_apps,
+    train_eviction,
+    tune_exponent,
+)
 from prewarm.trace import Trace
 from prewarm.units import MINUTES_PER_DAY
 
@@ -84,13 +92,35 @@ def test_training_keeps_the_best_policy_it_tried(
     assert bests[-1] == first.best
 
 
-def test_the_trained_policy_is_scored_against_forecast_and_hindsight() -> None:
+def test_an_exponent_scales_only_the_predicted_minutes() -> None:
+    assert exponent_weights(1.0) == FORECAST_WEIGHTS
+    halved = dict(zip(FEATURES, exponent_weights(0.5), strict=True))
+    assert halved.pop("log predicted minutes to next call, 75th percentile") == -0.5
+    assert halved.pop("log GiB") == -1.0
+    assert not any(halved.values())
+
+
+def test_the_exponent_is_tuned_on_the_replay_the_policy_trains_on(
+    trained_twice: tuple[TrainedPolicy, TrainedPolicy],
+) -> None:
     trace = busy()
-    trained, comparison = compare_rl(
+    prior = GapPrior.fit(trace)
+    tuned = tune_exponent(trace, ShadowPriced(prior, 3.0), 2.0, prior, QUICK)
+    tried = dict(tuned.tried)
+    assert tuple(tried) == EXPONENTS
+    # Exponent 1 is forecast eviction, where training starts
+    assert tried[1.0] == trained_twice[0].start
+    assert tried[tuned.exponent] == min(tried.values())
+
+
+def test_the_trained_policy_is_scored_against_exponent_forecast_and_hindsight() -> None:
+    trace = busy()
+    trained, tuned, comparison = compare_rl(
         trace, 2 * MINUTES_PER_DAY, 2.0, shadow_price=3.0, config=QUICK
     )
-    policy, forecast, hindsight = comparison.scores
+    policy, exponent, forecast, hindsight = comparison.scores
     assert policy.policy.endswith("+ RL policy")
+    assert exponent.policy.endswith(f"+ exponent {tuned.exponent:g}")
     assert forecast.policy.endswith("+ forecast")
     assert hindsight.policy.endswith("hindsight (reads the future)")
     assert policy.learned_reduction_pct.estimate == 0.0

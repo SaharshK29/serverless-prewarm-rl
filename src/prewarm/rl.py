@@ -15,6 +15,10 @@ Training starts from `FORECAST_WEIGHTS`, so it is a challenger to forecast
 eviction: it can only win by finding a better ranking. To keep each replay
 cheap, it trains on a random fraction of the apps, in a pool scaled to the
 share of memory those apps use without a limit.
+
+`tune_exponent` is the control: one number, picked from a grid on the same
+replays. What the trained policy adds beyond it is what learning eight weights
+was worth.
 """
 
 from collections.abc import Callable
@@ -33,6 +37,11 @@ from prewarm.trace import Trace
 from prewarm.units import MINUTES_PER_DAY
 
 UNLIMITED_GIB: Final = 1e12
+EXPONENTS: Final = tuple(k / 10 for k in range(11))
+"""Grid for `tune_exponent`: 0 ranks by size alone, 1 is forecast eviction."""
+
+type _ColdStarts = Callable[[NDArray[np.float64]], int]
+"""Cold starts on the training replay when evicting by the given weights."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +84,28 @@ class TrainedPolicy:
     best: int
     """Cold starts of `weights` on the training replay."""
     steps: tuple[TrainingStep, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class TunedExponent:
+    """The exponent with the fewest cold starts on the training replay."""
+
+    exponent: float
+    tried: tuple[tuple[float, int], ...]
+    """Every (exponent, cold starts) replayed, in grid order."""
+
+    @property
+    def weights(self) -> tuple[float, ...]:
+        """`Eviction.POLICY` weights that rank by this exponent."""
+        return exponent_weights(self.exponent)
+
+
+def exponent_weights(exponent: float) -> tuple[float, ...]:
+    """Return weights that evict the largest predicted minutes^exponent x GiB first.
+
+    Forecast eviction is the case `exponent` = 1.
+    """
+    return (0.0, -exponent, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0)
 
 
 def sample_apps(trace: Trace, fraction: float, seed: int) -> Trace:
@@ -127,24 +158,7 @@ def train_eviction(
     Only `training` is replayed. Its first day warms every app's history and
     is not scored.
     """
-    sample = sample_apps(training, config.app_fraction, config.seed)
-    sample_windows = windows.decide(sample)
-    share = (
-        replay(sample, sample_windows, UNLIMITED_GIB, Eviction.LRU).mean_gib
-        / replay(training, windows.decide(training), UNLIMITED_GIB, Eviction.LRU).mean_gib
-    )
-
-    def cold_starts(weights: NDArray[np.float64]) -> int:
-        result = replay(
-            sample,
-            sample_windows,
-            capacity_gib * share,
-            Eviction.POLICY,
-            forecast=Forecast(prior, weights=_floats(weights)),
-            scored_from=MINUTES_PER_DAY,
-        )
-        return int(np.sum(result.cold_starts))
-
+    cold_starts = _training_replay(training, windows, capacity_gib, prior, config)
     rng = np.random.default_rng(config.seed + 1)
     center = _unit(np.array(FORECAST_WEIGHTS))
     with ThreadPoolExecutor(max_workers=config.workers) as executor:
@@ -165,12 +179,57 @@ def train_eviction(
     )
 
 
+def tune_exponent(
+    training: Trace,
+    windows: Policy,
+    capacity_gib: float,
+    prior: GapPrior,
+    config: TrainingConfig = DEFAULT_TRAINING,
+) -> TunedExponent:
+    """Pick the best of `EXPONENTS` on exactly the replay `train_eviction` learns from."""
+    cold_starts = _training_replay(training, windows, capacity_gib, prior, config)
+    candidates = [np.array(exponent_weights(exponent)) for exponent in EXPONENTS]
+    with ThreadPoolExecutor(max_workers=config.workers) as executor:
+        tried = tuple(zip(EXPONENTS, executor.map(cold_starts, candidates), strict=True))
+    best, _ = min(tried, key=lambda outcome: outcome[1])
+    return TunedExponent(best, tried)
+
+
+def _training_replay(
+    training: Trace,
+    windows: Policy,
+    capacity_gib: float,
+    prior: GapPrior,
+    config: TrainingConfig,
+) -> _ColdStarts:
+    """Return the function both learners minimize: cold starts on the sampled apps."""
+    sample = sample_apps(training, config.app_fraction, config.seed)
+    sample_windows = windows.decide(sample)
+    share = (
+        replay(sample, sample_windows, UNLIMITED_GIB, Eviction.LRU).mean_gib
+        / replay(training, windows.decide(training), UNLIMITED_GIB, Eviction.LRU).mean_gib
+    )
+
+    def cold_starts(weights: NDArray[np.float64]) -> int:
+        result = replay(
+            sample,
+            sample_windows,
+            capacity_gib * share,
+            Eviction.POLICY,
+            forecast=Forecast(prior, weights=_floats(weights)),
+            scored_from=MINUTES_PER_DAY,
+        )
+        return int(np.sum(result.cold_starts))
+
+    return cold_starts
+
+
 def _step(
     center: NDArray[np.float64],
     rng: np.random.Generator,
     config: TrainingConfig,
     executor: ThreadPoolExecutor,
-    cold_starts: Callable[[NDArray[np.float64]], int],
+    cold_starts: _ColdStarts,
 ) -> tuple[NDArray[np.float64], list[tuple[int, NDArray[np.float64]]]]:
     """Take one step; return the new center and every (cold starts, weights) tried.
 

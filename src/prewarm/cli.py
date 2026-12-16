@@ -354,7 +354,17 @@ def rl(  # noqa: PLR0913, PLR0917
     trace = _load_trace(trace_dir, days)
     split = _held_out_split(trace, train_days)
     config = replace(DEFAULT_TRAINING, iterations=iterations)
-    trained, comparison = compare_rl(trace, split, capacity_gib, shadow_price, config=config)
+    trained, tuned, comparison = compare_rl(
+        trace, split, capacity_gib, shadow_price, config=config
+    )
+
+    grid = Table(title="Control: evict by predicted minutes^a x GiB, same training replay")
+    for heading in ("a", "Cold starts"):
+        grid.add_column(heading, justify="right")
+    for exponent, cold in tuned.tried:
+        mark = " (chosen)" if exponent == tuned.exponent else ""
+        grid.add_row(f"{exponent:g}{mark}", f"{cold:,}")
+    console.print(grid)
 
     progress = Table(title="Training: cold starts on the sampled training apps")
     for heading in ("Iteration", "Center", "Best so far"):

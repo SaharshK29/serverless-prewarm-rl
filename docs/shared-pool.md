@@ -99,7 +99,10 @@ reference.
 Reinforcement learning was then tried as a challenger, starting from
 forecast eviction and learning only from cold starts on week 1. It beat
 forecast eviction on week 2 in every pool, by 2.8% to 5.8%, closing up to
-half of the remaining gap. See [`rl-eviction.md`](rl-eviction.md).
+half of the remaining gap. It is not strictly needed in the smaller pools:
+evicting by minutes^a x GiB, with `a` tuned on week 1, gets 85% and 91% of
+that gain at 1,000 and 1,500 GiB. At 2,200 GiB it gets 11%. See
+[`rl-eviction.md`](rl-eviction.md#is-learning-eight-weights-worth-it).
 
 ## Replay rules
 
